@@ -46,7 +46,6 @@ module uart_controller #(
   // uart receiver
   logic rxd_data_ready;
   logic [7:0] rxd_data;
-  logic rxd_clear;
 
   async_receiver #(
       .ClkFrequency(CLK_FREQ),
@@ -55,27 +54,29 @@ module uart_controller #(
       .clk           (clk_i),
       .RxD           (uart_rxd_i),
       .RxD_data_ready(rxd_data_ready),
-      .RxD_clear     (rxd_clear),
+      .RxD_clear     (rst_i || rxd_data_ready), // 每个完整字节产生一拍 ready
       .RxD_data      (rxd_data)
   );
 
-  // bug fix: 锁存已接收完成的字节, 避免下一帧开始移位时覆盖 RxD_data 导致读出脏数据
+  // 锁存首个未读字节, 读 DATA 和新字节同拍时用新字节补入
   logic [7:0] rxd_hold;
-  logic rxd_ready_d;
+  logic rx_pending;
+  wire wb_read = !rst_i && wb_cyc_i && wb_stb_i && !wb_ack_o && !wb_we_i;
+  wire rxd_read = wb_read && (wb_adr_i[7:0] == REG_DATA) && (|wb_sel_i);
   always_ff @(posedge clk_i) begin
       if (rst_i) begin
-          rxd_ready_d <= 1'b0;
+          rx_pending <= 1'b0;
           rxd_hold <= 8'h00;
-      end else begin
-          rxd_ready_d <= rxd_data_ready;
-          if (rxd_data_ready && !rxd_ready_d) begin 
-              rxd_hold <= rxd_data;
-          end
+      end else if (rxd_data_ready && (!rx_pending || rxd_read)) begin
+          rx_pending <= 1'b1;
+          rxd_hold <= rxd_data;
+      end else if (rxd_read) begin
+          rx_pending <= 1'b0;
       end
   end
 
   /*-- internal registers --*/
-  wire [7:0] reg_status = {2'b0, ~txd_busy, 4'b0, rxd_data_ready};
+  wire [7:0] reg_status = {2'b0, ~txd_busy, 4'b0, rx_pending};
 
   /*-- wishbone fsm --*/
   always_ff @(posedge clk_i) begin
@@ -112,17 +113,13 @@ module uart_controller #(
 
   // read logic
   always_ff @(posedge clk_i) begin
-    if(rst_i) begin
-      rxd_clear <= 1;  // clear rxd to initialize dataready
-    end else if(wb_stb_i && !wb_we_i) begin
+    if (wb_read) begin
       case (wb_adr_i[7:0])
         REG_DATA: begin
           if (wb_sel_i[0]) wb_dat_o[7:0] <= rxd_hold;
           if (wb_sel_i[1]) wb_dat_o[15:8] <= rxd_hold;
           if (wb_sel_i[2]) wb_dat_o[23:16] <= rxd_hold;
           if (wb_sel_i[3]) wb_dat_o[31:24] <= rxd_hold;
-
-          rxd_clear <= 1;
         end
 
         REG_STATUS: begin
@@ -134,8 +131,6 @@ module uart_controller #(
 
         default: ;  // do nothing
       endcase
-    end else begin
-      rxd_clear <= 0;
     end
   end
 
