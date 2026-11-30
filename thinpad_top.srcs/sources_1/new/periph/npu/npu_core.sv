@@ -21,16 +21,16 @@
 
 module npu_core #(
     parameter PE_N      = 4,    // 脉动阵列大小
-    parameter L0A_DEPTH = 64,   // L0A 深度
-    parameter L0B_DEPTH = 4,    // L0B 深度
-    parameter L0C_DEPTH = 64,   // L0C 深度
+    parameter L0A_DEPTH = 128, // 2 bank x 64 行
+    parameter L0B_DEPTH = 128, // 2 bank x 64 字
+    parameter L0C_DEPTH = 512, // 2 bank x 256 行 (4 个 j-tile)
     localparam L0A_DW = PE_N * 8,     // L0A 宽度（A 一行 PE_N 个 int8）
     localparam L0B_DW = PE_N * 8,     // L0B 宽度（B 一行 PE_N 个 int8）
     localparam L0C_DW = PE_N * 32,    // L0C 宽度（C 一行 PE_N 个 int32）
     localparam L0A_AW = $clog2(L0A_DEPTH),
     localparam L0B_AW = $clog2(L0B_DEPTH),
     localparam L0C_AW = $clog2(L0C_DEPTH),
-    localparam M_MAX  = (L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH,
+    localparam M_MAX = ((L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH) / 2,
     localparam MM1_W  = $clog2(M_MAX)    // 行数 M-1 的位宽（一次 TMUL 最多 L0A/L0C 深度较小者）
 ) (
     input  wire                   clk,
@@ -62,7 +62,24 @@ module npu_core #(
     input  wire                   cr_valid,
     input  wire [L0C_AW-1:0]      cr_addr,
     output wire [L0C_DW-1:0]      cr_data,
-    output wire                   cr_ready        // L0C 读端口 ready（高=可接受 CPU 读；累加时拉低）
+    output wire cr_ready, // L0C 读端口 ready(高=可接受 CPU 读; 累加时拉低)
+
+    // DMA 写 L0A/L0B
+    input wire dma_l0a_we,
+    input wire [L0A_AW-1:0] dma_l0a_addr,
+    input wire [L0A_DW-1:0] dma_l0a_wdata,
+    input wire dma_l0b_we,
+    input wire [L0B_AW-1:0] dma_l0b_addr,
+    input wire [L0B_DW-1:0] dma_l0b_wdata,
+    input wire dma_l0_req,
+    input wire dma_l0_target,
+    output wire dma_l0_ready,
+
+    // DMA 读 L0C(core acc > CPU > DMA)
+    input wire dma_l0c_re,
+    input wire [L0C_AW-1:0] dma_l0c_addr,
+    output wire [L0C_DW-1:0] dma_l0c_rdata,
+    output wire dma_l0c_ready
 );
 
   // ============ 脉动阵列 ============
@@ -96,15 +113,32 @@ module npu_core #(
   wire          l0c_wen;
   wire [L0C_DW-1:0] l0c_wdata;
 
+  // L0A/L0B 写口复用
+  wire l0a_we_m;
+  wire [L0A_AW-1:0] l0a_addra;
+  wire [L0A_DW-1:0] l0a_dina;
+  wire l0b_we_m;
+  wire [L0B_AW-1:0] l0b_addra;
+  wire [L0B_DW-1:0] l0b_dina;
+
+  assign l0a_we_m = aw_valid | dma_l0a_we;
+  assign l0a_addra = aw_valid ? aw_addr : dma_l0a_addr;
+  assign l0a_dina = aw_valid ? aw_data : dma_l0a_wdata;
+  assign l0b_we_m = bw_valid | dma_l0b_we;
+  assign l0b_addra = bw_valid ? bw_addr : dma_l0b_addr;
+  assign l0b_dina = bw_valid ? bw_data : dma_l0b_wdata;
+
+  assign dma_l0_ready = dma_l0_req ? (dma_l0_target ? ~bw_valid : ~aw_valid) : 1'b1;
+
   blockram_1r1w #(.DEPTH(L0A_DEPTH), .DATA_W(L0A_DW)) u_l0a (
       .clk(clk), .rst(rst),
-      .wea(aw_valid), .addra(aw_addr), .dina(aw_data),
+      .wea(l0a_we_m), .addra(l0a_addra), .dina(l0a_dina),
       .enb(l0a_ren), .addrb(l0a_raddr), .doutb(l0a_rdata)
   );
 
   blockram_1r1w #(.DEPTH(L0B_DEPTH), .DATA_W(L0B_DW)) u_l0b (
       .clk(clk), .rst(rst),
-      .wea(bw_valid), .addra(bw_addr), .dina(bw_data),
+      .wea(l0b_we_m), .addra(l0b_addra), .dina(l0b_dina),
       .enb(l0b_ren), .addrb(l0b_raddr), .doutb(l0b_rdata)
   );
 
@@ -303,16 +337,17 @@ module npu_core #(
     end
   end
 
-  // L0C 读端口仲裁（ready-valid）：core 的 acc 读改写占用读端口（发读拍）时 cr_ready 拉低，
-  // CPU 读 L0C 挂起等待；acc 读改写的发读拍提前一拍（raddr = 下一拍写地址）
-  wire l0c_rdata_used = acc && (tmul_state == TS_MUL) && (t_cnt >= l0c_rdata_START) && (t_cnt <= {{(TCNT_W-MM1_W){1'b0}}, m_m1} + l0c_rdata_START);
-  // ready-valid 握手： 只有 valid & ready 同时为 1（握手 cr_hs）才真正读 CPU 地址。
-  // acc 读改写优先使用读端口，不因 CPU 请求而被打断。
-  wire cr_hs = cr_valid && cr_ready;              // ready-valid 握手
-  assign cr_ready  = !l0c_rdata_used;             // ready 只依赖端口空闲
-  assign l0c_ren   = l0c_rdata_used | cr_hs;      // acc 读改写或握手拍才发读
-  assign l0c_raddr = cr_hs ? cr_addr : l0c_raddr_reg;
-  assign l0c_waddr = l0c_waddr_reg;
+    // L0C 读端口仲裁(ready-valid)
+    wire l0c_rdata_used = acc && (tmul_state == TS_MUL) && (t_cnt >= l0c_rdata_START) && (t_cnt <= {{(TCNT_W-MM1_W){1'b0}}, m_m1} + l0c_rdata_START);
+    wire cr_hs = cr_valid && cr_ready; // CPU ready-valid 握手
+    wire dma_hs = dma_l0c_re && dma_l0c_ready; // DMA ready-valid 握手
+    assign cr_ready = !l0c_rdata_used; // 端口空闲即可接受 CPU 读
+    assign dma_l0c_ready = !l0c_rdata_used && !cr_valid; // CPU 优先, DMA 让路
+    assign l0c_ren = l0c_rdata_used | cr_hs | dma_hs;
+    assign l0c_raddr = l0c_rdata_used ? l0c_raddr_reg :
+                      cr_hs ? cr_addr : dma_l0c_addr;
+    assign l0c_waddr = l0c_waddr_reg;
+    assign dma_l0c_rdata = l0c_rdata;
 
   localparam [TCNT_W-1:0] L0C_WR_START = TCNT_W'(2 * PE_N - 1);  // L0C 写窗口起点（t_cnt 偏移）
   assign l0c_wen   = (tmul_state == TS_MUL) && (t_cnt >= L0C_WR_START) && (t_cnt <= {{(TCNT_W-MM1_W){1'b0}}, m_m1} + L0C_WR_START);
