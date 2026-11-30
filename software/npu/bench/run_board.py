@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+"""在 ThinPAD 云平台上跑 NPU benchmark.
+
+登录/复用 token, 申请板卡, 上传 bitstream 和 bench_board.bin,
+通过串口读取 REP/BENCH 行并生成结果表.
+"""
+
 import argparse
 import base64
 import hashlib
@@ -21,19 +28,21 @@ REPO = BENCH_DIR.parents[2]
 BIT = REPO / "build" / "bit" / "thinpad_top.bit"
 BIN = BENCH_DIR / "bench_board.bin"
 OUTDIR = REPO / "build" / "npu_bench"
-CFG_ADDR = 0x100000  # BaseRAM offset -> 0x8010_0000
+CFG_ADDR = 0x100000 # BaseRAM offset -> 0x8010_0000
 REDIRECT = "http://127.0.0.1:8765/callback"
 SCOPE = "thinpad:read thinpad:control"
 
+
 # 1. OAuth
-def _post_form(url, data):
+def _post_form(url: str, data: dict) -> dict:
     req = urllib.request.Request(
         url, data=urllib.parse.urlencode(data).encode(),
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
 
-def login(token_path):
+
+def login(token_path: Path) -> None:
     verifier = base64.urlsafe_b64encode(os.urandom(48)).decode().rstrip("=")
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -60,7 +69,7 @@ def login(token_path):
 
     result = {}
 
-    class H(BaseHTTPRequestHandler):
+    class CallbackHandler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
@@ -75,7 +84,7 @@ def login(token_path):
                 result["code"] = code
             self.server.shutdown_now = True
 
-    srv = HTTPServer(("127.0.0.1", 8765), H)
+    srv = HTTPServer(("127.0.0.1", 8765), CallbackHandler)
     webbrowser.open(url)
     while not getattr(srv, "shutdown_now", False):
         srv.handle_request()
@@ -93,7 +102,8 @@ def login(token_path):
     os.chmod(token_path, 0o600)
     print("token saved to", token_path)
 
-def load_token(token_path):
+
+def load_token(token_path: Path) -> str:
     tok = json.loads(token_path.read_text())
     client_id = tok.get("client_id") or tok.get("_client_id")
     if not client_id:
@@ -113,12 +123,12 @@ def load_token(token_path):
 
 # 2. MCP
 class MCPClient:
-    def __init__(self, token):
+    def __init__(self, token: str) -> None:
         self.token = token
         self.session = None
         self.next_id = 1
 
-    def _rpc(self, payload, timeout=180):
+    def _rpc(self, payload: dict, timeout: int = 180) -> dict | None:
         headers = {
             "Authorization": "Bearer " + self.token,
             "Content-Type": "application/json",
@@ -138,14 +148,14 @@ class MCPClient:
             return json.loads(data[-1]) if data else None
         return json.loads(raw) if raw.strip() else None
 
-    def init(self):
+    def init(self) -> None:
         self._rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                    "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                               "clientInfo": {"name": "cod26-npu-bench", "version": "0"}}})
         self.next_id = 2
         self._rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def call(self, name, args=None):
+    def call(self, name: str, args: dict | None = None):
         r = self._rpc({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
                        "params": {"name": name, "arguments": args or {}}})
         self.next_id += 1
@@ -164,20 +174,21 @@ class MCPClient:
         except Exception:
             return txt
 
-    def wait(self, op, timeout=300):
+    def wait(self, op, timeout: int = 300):
         oid = op.get("operation_id") if isinstance(op, dict) else None
         if not oid:
             return op
         deadline = time.time() + timeout
+        last = op
         while time.time() < deadline:
-            r = self.call("thinpad_operation_get", {"operation_id": oid})
-            if (r.get("state") or "").lower() in (
+            last = self.call("thinpad_operation_get", {"operation_id": oid})
+            if (last.get("state") or "").lower() in (
                     "succeeded", "success", "completed", "done", "failed", "error", "cancelled"):
-                return r
+                return last
             time.sleep(0.5)
-        return r
+        return last
 
-    def upload(self, path, name):
+    def upload(self, path: str | Path, name: str) -> str:
         data = Path(path).read_bytes()
         prep = self.call("thinpad_transfer_prepare", {
             "direction": "upload", "name": name, "size": len(data),
@@ -188,8 +199,9 @@ class MCPClient:
         urllib.request.urlopen(req, timeout=600).read()
         return prep["artifact_id"]
 
+
 # 3. Run
-def acquire(cli, board, wait_s):
+def acquire(cli: MCPClient, board: str, wait_s: float) -> tuple[str, str]:
     deadline = time.time() + wait_s
     while True:
         key = "bench-" + uuid.uuid4().hex[:16]
@@ -206,7 +218,8 @@ def acquire(cli, board, wait_s):
             continue
         raise RuntimeError("lease failed: %r" % (r,))
 
-def run(args):
+
+def run(args: argparse.Namespace) -> int:
     cli = MCPClient(load_token(args.token))
     cli.init()
     lease, key = acquire(cli, args.board, args.wait_lease)
@@ -265,10 +278,11 @@ def run(args):
     print(text)
     OUTDIR.mkdir(parents=True, exist_ok=True)
     (OUTDIR / "board_uart.log").write_text(text)
-    report(text, args)
+    report(text)
     return 0 if b"BENCH-DONE" in out else 1
 
-def report(text, args):
+
+def report(text: str) -> None:
     rows, cfg = [], {}
     for line in text.splitlines():
         p = line.split()
@@ -277,11 +291,14 @@ def report(text, args):
         elif line.startswith("CFG input="):
             cfg["raw"] = int(p[1].split("=")[1])
         elif line.startswith("BENCH ") and len(p) >= 9:
-            rows.append({
+            row = {
                 "ver": p[1], "M": int(p[2]), "N": int(p[3]), "K": int(p[4]),
                 "cycles": int(p[5]), "ldtile": int(p[6]), "tmul": int(p[7]),
                 "pass": p[8] == "PASS"}
-            )
+            for tok in p[9:]:
+                if tok.startswith("npu_busy="):
+                    row["npu_busy"] = int(tok.split("=", 1)[1])
+            rows.append(row)
     
     freq = cfg.get("freq", 50_000_000)
     peak = 2 * 4 * 4 * freq / 1e6
@@ -291,7 +308,7 @@ def report(text, args):
     for r in rows:
         ops = 2 * r["M"] * r["N"] * r["K"]
         mops = ops * freq / r["cycles"] / 1e6
-        busy = r["ldtile"] * 5 + r["tmul"] * 12
+        busy = r.get("npu_busy", r["ldtile"] * 5 + r["tmul"] * 12)
         other = r["cycles"] - busy
         print("| %s | %d | %d | %d | %d (%.1f%%) | %.2f | %.2f%% | %s |" % (
             r["ver"], r["M"], r["cycles"], busy, other, 100 * other / r["cycles"],
@@ -300,7 +317,8 @@ def report(text, args):
         json.dumps({"config": cfg, "rows": rows, "peak_mops": peak}, indent=2)
     )
 
-def main():
+
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--token", type=Path, default=DEFAULT_TOKEN)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -322,6 +340,7 @@ def main():
     if args.cfg is None:
         args.cfg = 0xFFFFFFFF
     return run(args)
+
 
 if __name__ == "__main__":
     sys.exit(main())
