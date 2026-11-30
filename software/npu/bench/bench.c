@@ -133,9 +133,9 @@ static npu_counts_t mm_v3c(const int8_t* A, const int8_t* B, int32_t* C,
                            int M, int N, int K) {
     return npu_matmul_tiled(A, B, C, M, N, K, 64, 1, 1);
 }
-static npu_counts_t mm_v3d(const int8_t* A, const int8_t* B, int32_t* C,
+static npu_counts_t mm_v4(const int8_t* A, const int8_t* B, int32_t* C,
                            int M, int N, int K) {
-    return npu_matmul_tiled(A, B, C, M, N, K, 8, 8, 8);
+    return npu_matmul_v4(A, B, C, M, N, K);
 }
 static npu_counts_t mm_v3e(const int8_t* A, const int8_t* B, int32_t* C,
                            int M, int N, int K) {
@@ -278,7 +278,7 @@ static const ver_entry_t vers[CFG_VER_NUM] = {
     {"v3a", mm_v3a, 0},
     {"v3b", mm_v3b, 0},
     {"v3c", mm_v3c, 0},
-    {"v3d", mm_v3d, 0},
+    {"v4", mm_v4, 0},
     {"v3e", mm_v3e, 0},
     {"best", mm_best, 0},
 };

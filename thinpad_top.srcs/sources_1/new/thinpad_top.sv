@@ -217,6 +217,9 @@ module thinpad_top (
     logic [31:0] ic_merge_addr;
     logic [31:0] ic_merge_data;
     logic [31:0] dc_merge_data;
+    logic npu_dma_snp_valid;
+    logic [31:0] npu_dma_snp_addr;
+    logic [31:0] npu_dma_snp_data;
 
     assign cpu_step = cpu_inst_ready && cpu_mem_ready;
 
@@ -249,7 +252,12 @@ module thinpad_top (
         .snoop_addr_o(dc_snoop_addr),
         .merge_addr_i(ic_merge_addr),
         .merge_data_i(ic_merge_data),
-        .merge_data_o(dc_merge_data)
+        .merge_data_o(dc_merge_data),
+
+        // DMA 写内存 snoop
+        .snp_valid_i(npu_dma_snp_valid),
+        .snp_addr_i(npu_dma_snp_addr),
+        .snp_data_i(npu_dma_snp_data)
     );
 
     // 总线
@@ -321,7 +329,12 @@ module thinpad_top (
         .wb_we_o(wbm_we_o)
     );
 
-    // CPU 与 NPU DMA 的总线仲裁：轮询，避免 DMA 长时间搬运时饿死 CPU 取指/MMIO
+    // NPU DMA 写内存的 snoop
+    assign npu_dma_snp_valid = npu_dma_we_o & npu_dma_ack_i;
+    assign npu_dma_snp_addr = npu_dma_adr_o;
+    assign npu_dma_snp_data = npu_dma_wdata_o;
+
+    // CPU 与 NPU DMA 的总线仲裁
     wb_arbiter_2 #(
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),

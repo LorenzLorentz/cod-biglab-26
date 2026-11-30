@@ -1,7 +1,7 @@
 module npu_dma #(
-    parameter int L0A_AW = 6,
-    parameter int L0B_AW = 2,
-    parameter int L0C_AW = 6
+    parameter int L0A_AW = 7,
+    parameter int L0B_AW = 7,
+    parameter int L0C_AW = 9
 ) (
     input logic clk,
     input logic rst,
@@ -37,20 +37,24 @@ module npu_dma #(
     input logic [127:0] l0c_rdata,
     input logic l0c_ready,
 
+    input logic l0_ready,
+    output logic l0_req,
+    output logic l0_target,
+
     output logic busy,
     output logic done,
     output logic err
 );
     // 寄存器偏移
-    localparam [5:0] R_SRC  = 6'h00;
-    localparam [5:0] R_DST  = 6'h04;
-    localparam [5:0] R_CNT  = 6'h08;
+    localparam [5:0] R_SRC = 6'h00;
+    localparam [5:0] R_DST = 6'h04;
+    localparam [5:0] R_CNT = 6'h08;
     localparam [5:0] R_SSTR = 6'h0C;
     localparam [5:0] R_DSTR = 6'h10;
-    localparam [5:0] R_SD2  = 6'h14;
-    localparam [5:0] R_CFG  = 6'h18;
-    localparam [5:0] R_CMD  = 6'h1C;
-    localparam [5:0] R_STA  = 6'h20;
+    localparam [5:0] R_SD2 = 6'h14;
+    localparam [5:0] R_CFG = 6'h18;
+    localparam [5:0] R_CMD = 6'h1C;
+    localparam [5:0] R_STA = 6'h20;
 
     // 配置寄存器
     logic [31:0] src_q, dst_q;
@@ -59,17 +63,17 @@ module npu_dma #(
     logic [15:0] s0_q, s1_q, d0_q, d1_q, s2_q, d2_q;
     logic [3:0] cfg_q;
     logic done_q, err_q;
+    logic start_pend; // CMD 已写, 等 store buffer 排空后启动
 
     // 状态机
     // 状态定义
     typedef enum logic [3:0] {
         D_IDLE,
-        D_RD, // 发内存读
-        D_L0_WR, // 写 L0A/L0B
+        D_RD, // 发内存读; ack 拍同时写 L0 并推进循环
+        D_L0_WR, // L0 写口被 MMIO 占用时, 暂存数据等下一拍写
         D_L0_RD, // 发 L0C 读 (ready-valid)
         D_L0_RD_WAIT, // 收 L0C 读数据
         D_WR, // 4 个 32bit 内存写
-        D_ADV, // 推进三层循环
         D_END // 错误结束
     } dma_state_t;
     dma_state_t state;
@@ -81,16 +85,57 @@ module npu_dma #(
     logic [15:0] c0, c1, c2;
     logic [15:0] n0, n1, n2;
     logic [31:0] b1_s, b2_s, b1_d, b2_d;
-    logic dir;
     logic [1:0] target;
     logic [1:0] lane;
 
     assign busy = (state != D_IDLE);
     assign cfg_rdata = {29'b0, err_q, done_q, busy};
 
-    wire start = cfg_we && (cfg_addr == R_CMD) && cfg_wdata[0] && (state == D_IDLE);
+    wire start = start_pend && (state == D_IDLE);
     wire cfg_bad = cfg_q[0] ? ((cfg_q[2:1] != 2'd2) || !cfg_q[3])
-        : ((cfg_q[2:1] == 2'd2) ||  cfg_q[3]);
+        : ((cfg_q[2:1] == 2'd2) || cfg_q[3]);
+
+    logic last_elem;
+    logic [31:0] src_nxt, dst_nxt;
+    logic [15:0] c0_nxt, c1_nxt, c2_nxt;
+    logic [31:0] b1s_nxt, b2s_nxt, b1d_nxt, b2d_nxt;
+    always_comb begin
+        src_nxt = src;
+        dst_nxt = dst;
+        c0_nxt = c0;
+        c1_nxt = c1;
+        c2_nxt = c2;
+        b1s_nxt = b1_s;
+        b2s_nxt = b2_s;
+        b1d_nxt = b1_d;
+        b2d_nxt = b2_d;
+        last_elem = 1'b0;
+
+        if (c0 > 16'd1) begin
+            c0_nxt = c0 - 16'd1;
+            src_nxt = src + {16'b0, s0};
+            dst_nxt = dst + {16'b0, d0};
+        end else if (c1 > 16'd1) begin
+            c0_nxt = n0;
+            c1_nxt = c1 - 16'd1;
+            b1s_nxt = b1_s + {16'b0, s1};
+            src_nxt = b1_s + {16'b0, s1};
+            b1d_nxt = b1_d + {16'b0, d1};
+            dst_nxt = b1_d + {16'b0, d1};
+        end else if (c2 > 16'd1) begin
+            c0_nxt = n0;
+            c1_nxt = n1;
+            c2_nxt = c2 - 16'd1;
+            b2s_nxt = b2_s + {16'b0, s2};
+            b1s_nxt = b2_s + {16'b0, s2};
+            src_nxt = b2_s + {16'b0, s2};
+            b2d_nxt = b2_d + {16'b0, d2};
+            b1d_nxt = b2_d + {16'b0, d2};
+            dst_nxt = b2_d + {16'b0, d2};
+        end else begin
+            last_elem = 1'b1;
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -108,6 +153,7 @@ module npu_dma #(
             cfg_q <= '0;
             done_q <= 1'b0;
             err_q <= 1'b0;
+            start_pend <= 1'b0;
             state <= D_IDLE;
             src <= '0;
             dst <= '0;
@@ -118,7 +164,6 @@ module npu_dma #(
             c0 <= '0; c1 <= '0; c2 <= '0;
             n0 <= '0; n1 <= '0; n2 <= '0;
             b1_s <= '0; b2_s <= '0; b1_d <= '0; b2_d <= '0;
-            dir <= 1'b0;
             target <= 2'd0;
             lane <= 2'd0;
         end else begin
@@ -145,6 +190,7 @@ module npu_dma #(
                         d2_q <= cfg_wdata[31:16];
                     end
                     R_CFG: cfg_q <= cfg_wdata[3:0];
+                    R_CMD: if (cfg_wdata[0] && (state == D_IDLE)) start_pend <= 1'b1;
                     R_STA: if (cfg_wdata[1]) done_q <= 1'b0;
                     default: ;
                 endcase
@@ -153,6 +199,7 @@ module npu_dma #(
             case (state)
                 D_IDLE: begin
                     if (start) begin
+                        start_pend <= 1'b0;
                         src <= src_q;
                         dst <= dst_q;
                         s0 <= s0_q; s1 <= s1_q; s2 <= s2_q;
@@ -167,7 +214,6 @@ module npu_dma #(
                         b2_s <= src_q;
                         b1_d <= dst_q;
                         b2_d <= dst_q;
-                        dir <= cfg_q[0];
                         target <= cfg_q[2:1];
                         done_q <= 1'b0;
                         err_q <= 1'b0;
@@ -183,17 +229,51 @@ module npu_dma #(
 
                 D_RD: begin
                     if (wb_ack_i) begin
-                        rd_data <= wb_dat_i;
                         if (wb_err_i) begin
                             err_q <= 1'b1;
                             state <= D_END;
+                        end else if (l0_ready) begin
+                            if (last_elem) begin
+                                done_q <= 1'b1;
+                                state <= D_IDLE;
+                            end else begin
+                                src <= src_nxt;
+                                dst <= dst_nxt;
+                                c0 <= c0_nxt;
+                                c1 <= c1_nxt;
+                                c2 <= c2_nxt;
+                                b1_s <= b1s_nxt;
+                                b2_s <= b2s_nxt;
+                                b1_d <= b1d_nxt;
+                                b2_d <= b2d_nxt;
+                                state <= D_RD;
+                            end
                         end else begin
+                            rd_data <= wb_dat_i;
                             state <= D_L0_WR;
                         end
                     end
                 end
 
-                D_L0_WR: state <= D_ADV;
+                D_L0_WR: begin
+                    if (l0_ready) begin
+                        if (last_elem) begin
+                            done_q <= 1'b1;
+                            state <= D_IDLE;
+                        end else begin
+                            src <= src_nxt;
+                            dst <= dst_nxt;
+                            c0 <= c0_nxt;
+                            c1 <= c1_nxt;
+                            c2 <= c2_nxt;
+                            b1_s <= b1s_nxt;
+                            b2_s <= b2s_nxt;
+                            b1_d <= b1d_nxt;
+                            b2_d <= b2d_nxt;
+                            state <= D_RD;
+                        end
+                    end
+                end
 
                 D_L0_RD: begin
                     if (l0c_ready) state <= D_L0_RD_WAIT;
@@ -211,41 +291,24 @@ module npu_dma #(
                             err_q <= 1'b1;
                             state <= D_END;
                         end else if (lane == 2'd3) begin
-                            state <= D_ADV;
+                            if (last_elem) begin
+                                done_q <= 1'b1;
+                                state <= D_IDLE;
+                            end else begin
+                                src <= src_nxt;
+                                dst <= dst_nxt;
+                                c0 <= c0_nxt;
+                                c1 <= c1_nxt;
+                                c2 <= c2_nxt;
+                                b1_s <= b1s_nxt;
+                                b2_s <= b2s_nxt;
+                                b1_d <= b1d_nxt;
+                                b2_d <= b2d_nxt;
+                                state <= D_L0_RD;
+                            end
                         end else begin
                             lane <= lane + 2'd1;
                         end
-                    end
-                end
-
-                D_ADV: begin
-                    if (c0 > 16'd1) begin
-                        c0 <= c0 - 16'd1;
-                        src <= src + {16'b0, s0};
-                        dst <= dst + {16'b0, d0};
-                        state <= dir ? D_L0_RD : D_RD;
-                    end else if (c1 > 16'd1) begin
-                        c0 <= n0;
-                        c1 <= c1 - 16'd1;
-                        b1_s <= b1_s + {16'b0, s1};
-                        src <= b1_s + {16'b0, s1};
-                        b1_d <= b1_d + {16'b0, d1};
-                        dst <= b1_d + {16'b0, d1};
-                        state <= dir ? D_L0_RD : D_RD;
-                    end else if (c2 > 16'd1) begin
-                        c0 <= n0;
-                        c1 <= n1;
-                        c2 <= c2 - 16'd1;
-                        b2_s <= b2_s + {16'b0, s2};
-                        b1_s <= b2_s + {16'b0, s2};
-                        src  <= b2_s + {16'b0, s2};
-                        b2_d <= b2_d + {16'b0, d2};
-                        b1_d <= b2_d + {16'b0, d2};
-                        dst <= b2_d + {16'b0, d2};
-                        state <= dir ? D_L0_RD : D_RD;
-                    end else begin
-                        done_q <= 1'b1;
-                        state <= D_IDLE;
                     end
                 end
 
@@ -291,16 +354,23 @@ module npu_dma #(
     end
 
     // L0 端口
-    assign l0a_we = (state == D_L0_WR) && (target == 2'd0);
-    assign l0a_addr = dst[L0A_AW+1:2];
-    assign l0a_wdata = rd_data;
+    wire dir0_ack = (state == D_RD) && wb_ack_i && l0_ready && !wb_err_i;
+    wire dir0_hold = (state == D_L0_WR) && l0_ready;
+    wire dir0_wr = dir0_ack || dir0_hold;
 
-    assign l0b_we = (state == D_L0_WR) && (target == 2'd1);
+    assign l0a_we = (target == 2'd0) && dir0_wr;
+    assign l0a_addr = dst[L0A_AW+1:2];
+    assign l0a_wdata = (state == D_L0_WR) ? rd_data : wb_dat_i;
+
+    assign l0b_we = (target == 2'd1) && dir0_wr;
     assign l0b_addr = dst[L0B_AW+1:2];
-    assign l0b_wdata = rd_data;
+    assign l0b_wdata = (state == D_L0_WR) ? rd_data : wb_dat_i;
 
     assign l0c_re = (state == D_L0_RD);
     assign l0c_addr = src[L0C_AW+3:4];
+
+    assign l0_req = ((state == D_RD) && wb_ack_i && !wb_err_i) || (state == D_L0_WR);
+    assign l0_target = target[0];
 
     assign done = done_q;
     assign err = err_q;

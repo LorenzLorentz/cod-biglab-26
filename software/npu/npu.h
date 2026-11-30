@@ -14,10 +14,15 @@
 #define NPU_REG_C_BASE (NPU_BASE + 0x10) // TMUL 的 C 行块基址(L0C 字偏移)
 #define NPU_REG_M_ROWS (NPU_BASE + 0x14) // TMUL 的 A/C 行数 M-1(默认 0..63 -> M=1..64)
 
-// L0 暂存(各段独立固定基址, 全行优先)
-#define NPU_L0A_DATA(w) (NPU_BASE + 0x100 + (w) * 4) // A: 64 字, 字 = A 的一行 4 int8
-#define NPU_L0B_DATA(w) (NPU_BASE + 0x200 + (w) * 4) // B: 4 字, 字 = B 的一行 4 int8
-#define NPU_L0C_DATA(w) (NPU_BASE + 0x300 + (w) * 4) // C: w = 128 位字号 * 4 + lane(int32)
+// L0 暂存
+#define NPU_L0_BANK_WORDS 64 // A/B 每 bank 字数
+#define NPU_L0C_BANK_WORDS 256 // C 每 bank 字数(4 个 j-tile)
+#define NPU_L0A_DATA(w) (NPU_BASE + 0x1000 + (w) * 4) // A: 128 字(2 bank x 64), 字 = A 的一行 4 int8
+#define NPU_L0B_DATA(w) (NPU_BASE + 0x1200 + (w) * 4) // B: 128 字(2 bank x 64), 4 字一个 4x4 子块
+#define NPU_L0C_DATA(w) (NPU_BASE + 0x1400 + (w) * 4) // C: w = 128 位字号 * 4 + lane(int32)
+#define NPU_L0A_WORD(bank, w) ((bank) * NPU_L0_BANK_WORDS + (w))
+#define NPU_L0B_WORD(bank, w) ((bank) * NPU_L0_BANK_WORDS + (w))
+#define NPU_L0C_WORD(bank, w) ((bank) * NPU_L0C_BANK_WORDS + (w))
 
 #define NPU_CMD_LDTILE (1u << 0)
 #define NPU_CMD_TMUL (1u << 1)
@@ -26,10 +31,31 @@
 #define NPU_STATUS_BUSY (1u << 0)
 #define NPU_STATUS_DONE (1u << 1)
 
-// L0 容量(默认与 npu_top 的 L0A_DEPTH/L0C_DEPTH 一致)
-#define NPU_L0A_DEPTH 64 // A 行缓冲(字 = 一行 4 int8)
+// L0 容量
+#define NPU_L0A_DEPTH 64 // A 行缓冲
 #define NPU_L0B_DEPTH 4 // B 4×4 子块
-#define NPU_L0C_DEPTH 64 // C 行缓冲(字 = 一行 4 int32)
+#define NPU_L0C_DEPTH 64 // v1-v3 的 C 面板行数; 硬件每 bank 256 字
+
+// DMA 寄存器
+#define NPU_REG_DMA_SRC (NPU_BASE + 0x20)
+#define NPU_REG_DMA_DST (NPU_BASE + 0x24)
+#define NPU_REG_DMA_CNT (NPU_BASE + 0x28)
+#define NPU_REG_DMA_SSTR (NPU_BASE + 0x2C)
+#define NPU_REG_DMA_DSTR (NPU_BASE + 0x30)
+#define NPU_REG_DMA_SD2 (NPU_BASE + 0x34)
+#define NPU_REG_DMA_CFG (NPU_BASE + 0x38)
+#define NPU_REG_DMA_CMD (NPU_BASE + 0x3C)
+#define NPU_REG_DMA_STATUS (NPU_BASE + 0x40)
+
+#define NPU_DMA_BUSY (1u << 0)
+#define NPU_DMA_DONE (1u << 1)
+#define NPU_DMA_ERR (1u << 2)
+
+#define NPU_DMA_CFG_DIR (1u << 0) // 0: mem->L0, 1: L0->mem
+#define NPU_DMA_CFG_TGT_A (0u << 1)
+#define NPU_DMA_CFG_TGT_B (1u << 1)
+#define NPU_DMA_CFG_TGT_C (2u << 1)
+#define NPU_DMA_CFG_ELEM16 (1u << 3)
 
 #define NPU_M_TILE_MAX 64 // 一次 TMUL 最多 64 行
 #define NPU_N_TILE 4 // 一次 TMUL 算 4 列
@@ -54,6 +80,8 @@ npu_counts_t npu_matmul_v3(const int8_t* A, const int8_t* B, int32_t* C, int m, 
 // 参数化分块: 一次 TMUL 算 mt 行; jt 个 4 列 C 面板常驻 L0C;
 // kt 个 4 列 A 子块常驻 L0A. 要求 mt*jt <= 64、mt*kt <= 64.
 npu_counts_t npu_matmul_tiled(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k, int mt, int jt, int kt);
+// v4: DMA 搬 A/B、DMA 回写 C, L0 双 bank 预取(指令仍逐条等待队列)
+npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k);
 // 算子库入口: 16x16x16 以下用 v1, 否则用 v3.
 static inline npu_counts_t npu_matmul_best(const int8_t* A, const int8_t* B,
                                            int32_t* C, int m, int n, int k) {
