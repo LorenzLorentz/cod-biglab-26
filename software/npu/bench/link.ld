@@ -1,4 +1,4 @@
-/* 裸机 benchmark 链接脚本：程序加载到 BaseRAM*/
+/* 裸机 benchmark 链接脚本: 程序加载到 BaseRAM*/
 ENTRY(_start)
 MEMORY {
   ram (rwx) : ORIGIN = 0x80000000, LENGTH = 4M
