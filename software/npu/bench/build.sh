@@ -13,8 +13,11 @@ else
     EXTRA=
 fi
 
+OPT=${OPT:--O2}
+EXTRA_CFLAGS=${EXTRA_CFLAGS:-}
+# shellcheck disable=SC2086
 $CC -march=rv32i_zicsr -mabi=ilp32 -nostdlib -nostartfiles \
-    -T link.ld -O2 -fno-builtin -fsigned-char -I. -I.. $EXTRA \
+    -T link.ld $OPT $EXTRA_CFLAGS -fno-builtin -fsigned-char -I. -I.. $EXTRA \
     crt0.S bench.c ../npu.c -lgcc -o "$OUT.elf"
 $OBJCOPY -O binary "$OUT.elf" "$OUT.bin"
 ls -l "$OUT.elf" "$OUT.bin"
