@@ -18,7 +18,7 @@ REBUILD=1 ./run_sim.sh ... # 强制重新 Verilator 编译
 python3 run_board.py run --cfg 0x... # bit31=micro, [8:6]=reps-1, [5:3]=ver, [2:0]=size
 ```
 
-版本: `v1`、`v2`、`v3a`=32/2/2、`v3b`=16/4/4(默认 v3)、`v3c`=64/1/1、`v3d`=8/8/8、`v3e`=20/3/3、`best`=按规模选 v1/v3.
+版本: `v1`、`v2`、`v3a`=32/2/2、`v3b`=16/4/4(默认 v3)、`v3c`=64/1/1、`v4`=DMA+双缓冲、`v3e`=20/3/3、`best`=按规模选 v1/v3.
 
 ## v3 分块
 
@@ -34,6 +34,17 @@ python3 run_board.py run --cfg 0x... # bit31=micro, [8:6]=reps-1, [5:3]=ver, [2:
 - A 按 `kk*mt + r` 写入 L0A, 尾块 `mr < mt` 时不会错位;
 - 热循环保持紧凑(本 CPU 的 I-cache 只有 64 项 x 4B, 展开/多一层函数调用都会显著变慢);
 - `npu_matmul_best` 在头文件里 inline: 小矩阵(< 16x16x16)走 v1.
+
+## v4: DMA + L0 双缓冲
+
+- `mt=64, jt=4, kt=1`: 一次 TMUL 64 行, 命令数从 1024 降到 256; jt=4 让一条 A 描述符覆盖 4 个 j-tile.
+- A 用 DMA 搬进 L0A bank^1, C 用 DMA 从 L0C 回写; B 只有 4 个字, 仍用 4 次 MMIO 写进 L0B bank^1.
+- L0A/L0B 各 2x64 字, L0C 2x256 字; 计算用当前 bank, 搬运写另一个 bank.
+- 64x64: **302513 -> 174655 周期 (1.73x)**; 32x32: 50400 -> 41185 (1.22x); 16x16 与 v3b 持平.
+- profile: A 搬运 63.7k -> 5.6k, C 回读 66.7k -> 23.5k; 剩余约 128k 是 256 条
+  LDTILE/TMUL 的 MMIO + 轮询开销, 下一步由指令队列解决.
+- 注: DMA 合并后顶层多一级双 master 仲裁, CPU 每个总线事务 +1 拍, 同配置 v3b 从
+  265405 变为约 302513; 上表 v3b 数字是仲裁前基线, 对比 v4 请用当前基线.
 
 ## 仿真结果(50 MHz, 单位: 周期 / MOPS / 利用率)
 
