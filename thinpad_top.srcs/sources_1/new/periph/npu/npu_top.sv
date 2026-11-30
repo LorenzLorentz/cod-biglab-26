@@ -8,13 +8,13 @@ module npu_top #(
     parameter ADDR_WIDTH = 32,
     parameter DATA_WIDTH = 32,
     parameter PE_N       = 4,    // 脉动阵列大小
-    parameter L0A_DEPTH  = 64,
-    parameter L0B_DEPTH  = 4,
-    parameter L0C_DEPTH  = 64,
+    parameter L0A_DEPTH = 128, // 2 bank x 64 行
+    parameter L0B_DEPTH = 128, // 2 bank x 64 字(一个 k0 group 的 B)
+    parameter L0C_DEPTH = 512, // 2 bank x 256 行 (4 个 j-tile)
     localparam L0A_AW = $clog2(L0A_DEPTH),
     localparam L0B_AW = $clog2(L0B_DEPTH),
     localparam L0C_AW = $clog2(L0C_DEPTH),
-    localparam M_MAX  = (L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH,
+    localparam M_MAX = ((L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH) / 2,
     localparam MM1_W  = $clog2(M_MAX)    // 行数 M-1 位宽
 ) (
     input  wire [ADDR_WIDTH-1:0] wb_adr_i,
@@ -69,6 +69,9 @@ module npu_top #(
   logic [L0C_AW-1:0] dma_l0c_addr;
   logic [31:0] dma_l0a_wdata, dma_l0b_wdata;
   logic dma_busy, dma_done, dma_err;
+  logic dma_l0_ready, dma_l0c_ready;
+  logic dma_l0_req, dma_l0_target;
+  logic [PE_N*32-1:0] dma_l0c_rdata;
 
   npu_wb #(
       .ADDR_WIDTH(ADDR_WIDTH),
@@ -149,7 +152,22 @@ module npu_top #(
       .bw_data   (bw_data),
       .cr_valid  (cr_valid),
       .cr_addr   (cr_addr),
-      .cr_data   (cr_data)
+      .cr_data(cr_data),
+
+      .dma_l0a_we(dma_l0a_we),
+      .dma_l0a_addr(dma_l0a_addr),
+      .dma_l0a_wdata(dma_l0a_wdata),
+      .dma_l0b_we(dma_l0b_we),
+      .dma_l0b_addr(dma_l0b_addr),
+      .dma_l0b_wdata(dma_l0b_wdata),
+      .dma_l0_req(dma_l0_req),
+      .dma_l0_target(dma_l0_target),
+      .dma_l0_ready(dma_l0_ready),
+
+      .dma_l0c_re(dma_l0c_re),
+      .dma_l0c_addr(dma_l0c_addr),
+      .dma_l0c_rdata(dma_l0c_rdata),
+      .dma_l0c_ready(dma_l0c_ready)
   );
 
   npu_dma #(
@@ -184,9 +202,11 @@ module npu_top #(
 
       .l0c_re(dma_l0c_re),
       .l0c_addr(dma_l0c_addr),
-      .l0c_rdata(128'b0),
-      .l0c_ready(1'b1),
-
+      .l0c_rdata(dma_l0c_rdata),
+      .l0c_ready(dma_l0c_ready),
+      .l0_ready(dma_l0_ready),
+      .l0_req(dma_l0_req),
+      .l0_target(dma_l0_target),
       .busy(dma_busy),
       .done(dma_done),
       .err(dma_err)

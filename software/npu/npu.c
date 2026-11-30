@@ -341,6 +341,184 @@ npu_counts_t npu_matmul_v3(const int8_t* A, const int8_t* B, int32_t* C, int M, 
     return matmul_tiled_impl(A, B, C, M, N, K, 16, 4, 4);
 }
 
+//v4: DMA 搬运 + L0 双缓冲
+// 一次描述符搬一个 tile; A/B 搬进 bank^1, core 用 bank, C 用另一个 bank 回写.
+// 指令仍逐条 npu_wait()(指令队列由另一路优化负责), 所以当前主要收益来自
+// 去掉 MMIO 搬运, 以及搬运与 core 计算的重叠.
+
+static inline void dma_cfg(uint32_t src, uint32_t dst, uint32_t cnt,
+                           uint32_t sstr, uint32_t dstr, uint32_t sd2,
+                           uint32_t cfg) {
+    npu_write(NPU_REG_DMA_SRC, src);
+    npu_write(NPU_REG_DMA_DST, dst);
+    npu_write(NPU_REG_DMA_CNT, cnt);
+    npu_write(NPU_REG_DMA_SSTR, sstr);
+    npu_write(NPU_REG_DMA_DSTR, dstr);
+    npu_write(NPU_REG_DMA_SD2, sd2);
+    npu_write(NPU_REG_DMA_CFG, cfg);
+}
+
+static inline void dma_start(void) {
+    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE); // 清 done
+    npu_write(NPU_REG_DMA_CMD, 1);
+}
+
+static inline int dma_done(void) {
+    return (npu_read(NPU_REG_DMA_STATUS) & NPU_DMA_DONE) != 0;
+}
+
+static inline void dma_wait(void) {
+    while (!dma_done()) {
+    }
+    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
+}
+
+// A tile: rows x kk 个 4B, 源行距 stride; 目的 kk*mt + r
+static __attribute__((noinline)) void dma_load_a(const int8_t* a, int dst_word,
+                                                  int rows, int kk, int stride, int mt) {
+    uint32_t cnt = (uint32_t)(rows - 1) | ((uint32_t)(kk - 1) << 12);
+    uint32_t sstr = (uint32_t)stride | (4u << 16);
+    uint32_t dstr = 4u | ((uint32_t)(mt * 4) << 16);
+    dma_cfg((uint32_t)(uintptr_t)a, (uint32_t)(dst_word * 4), cnt, sstr, dstr, 0,
+            NPU_DMA_CFG_TGT_A);
+    dma_start();
+}
+
+// B group: jts x kts 个 4x4, 源行距 N; 目的 jj*16 + kk*4 + r
+static __attribute__((noinline)) void dma_load_b(const int8_t* b, int dst_word,
+                                                  int N, int kts, int jts) {
+    uint32_t cnt = 3u | ((uint32_t)(kts - 1) << 12) | ((uint32_t)(jts - 1) << 24);
+    uint32_t sstr = (uint32_t)N | ((uint32_t)(4 * N) << 16);
+    uint32_t dstr = 4u | (16u << 16);
+    uint32_t sd2 = 4u | (64u << 16);
+    dma_cfg((uint32_t)(uintptr_t)b, (uint32_t)(dst_word * 4), cnt, sstr, dstr, sd2,
+            NPU_DMA_CFG_TGT_B);
+    dma_start();
+}
+
+// C panel: rows x jts 个 4x4; L0C 每字 16B, 目的每行 N*4B、每 jj 16B
+static __attribute__((noinline)) void dma_store_c(int c_word, int32_t* c,
+                                                   int rows, int jts, int N, int mt) {
+    uint32_t cnt = (uint32_t)(rows - 1) | ((uint32_t)(jts - 1) << 12);
+    uint32_t sstr = 16u | ((uint32_t)(mt * 16) << 16);
+    uint32_t dstr = (uint32_t)(N * 4) | (16u << 16);
+    dma_cfg((uint32_t)(c_word * 16), (uint32_t)(uintptr_t)c, cnt, sstr, dstr, 0,
+            NPU_DMA_CFG_DIR | NPU_DMA_CFG_TGT_C | NPU_DMA_CFG_ELEM16);
+    dma_start();
+}
+
+// v4 的 group 预取放到 noinline 函数里: 热循环只留 LDTILE/TMUL, 避免把 64 项 I-cache 冲掉(每 group 调一次).
+static __attribute__((noinline)) void v4_prefetch(const int8_t* A, const int8_t* B,
+                                                  int ai, int bj, int bk,
+                                                  int nmr, int njts, int noff,
+                                                  int K, int N, int mt) {
+    dma_load_a(A + ai * K + bk, noff, nmr, 1, K, mt);
+    const int8_t* bp = B + bk * N + bj;
+    for (int jj = 0; jj < njts; jj++) {
+        for (int r = 0; r < 4; r++) {
+            npu_write(NPU_L0B_DATA(noff + jj * 16 + r), load4(bp + jj * 4 + r * N));
+        }
+    }
+}
+
+npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int M, int N, int K) {
+    const int mt = 64, jt = 4;
+    int ldtile = 0, tmul = 0, busy = 0;
+    int gidx = 0, cidx = 0;
+
+    __asm__ volatile("fence" ::: "memory");
+
+    {
+        int mr = M < mt ? M : mt;
+        int jts = N >> 2;
+        if (jts > jt) {
+            jts = jt;
+        }
+        dma_load_a(A, 0, mr, 1, K, mt);
+        dma_wait();
+        for (int jj = 0; jj < jts; jj++) {
+            for (int r = 0; r < 4; r++) {
+                npu_write(NPU_L0B_DATA(jj * 16 + r), load4(B + jj * 4 + r * N));
+            }
+        }
+    }
+
+    for (int i = 0; i < M; i += mt) {
+        int mr = M - i;
+        if (mr > mt) {
+            mr = mt;
+        }
+        for (int j = 0; j < N; j += 4 * jt) {
+            int jts = (N - j) >> 2;
+            if (jts > jt) {
+                jts = jt;
+            }
+            int cw = (cidx & 1) * NPU_L0C_BANK_WORDS;
+
+            for (int k = 0; k < K; k += 4) {
+                int boff = (gidx & 1) * NPU_L0_BANK_WORDS;
+                int noff = ((gidx + 1) & 1) * NPU_L0_BANK_WORDS;
+
+                int ni = i, nj = j, nk = k + 4;
+                if (nk >= K) {
+                    nk = 0;
+                    nj += 4 * jt;
+                    if (nj >= N) {
+                        nj = 0;
+                        ni += mt;
+                    }
+                }
+                int has_next = ni < M;
+                int nmr = 0, njts = 0;
+                if (has_next) {
+                    nmr = M - ni;
+                    if (nmr > mt) {
+                        nmr = mt;
+                    }
+                    njts = (N - nj) >> 2;
+                    if (njts > jt) {
+                        njts = jt;
+                    }
+                }
+
+                npu_write(NPU_REG_A_BASE, (uint32_t)boff);
+                npu_write(NPU_REG_M_ROWS, (uint32_t)(mr - 1));
+                uint32_t tcmd = NPU_CMD_TMUL | ((k != 0) ? NPU_CMD_ACC : 0);
+
+                for (int jj = 0; jj < jts; jj++) {
+                    npu_write(NPU_REG_B_BASE, (uint32_t)(boff + jj * 16));
+                    npu_write(NPU_REG_CMD, NPU_CMD_LDTILE);
+                    npu_wait();
+                    ldtile++;
+
+                    npu_write(NPU_REG_C_BASE, (uint32_t)(cw + jj * mt));
+                    npu_write(NPU_REG_CMD, tcmd);
+                    tmul++;
+                    busy += 5 + 8 + mr;
+
+                    if (jj == 0 && has_next) {
+                        v4_prefetch(A, B, ni, nj, nk, nmr, njts, noff, K, N, mt);
+                    }
+                    npu_wait();
+                }
+
+                if (has_next) {
+                    dma_wait();
+                }
+                gidx++;
+            }
+
+            dma_store_c(cw, C + i * N + j, mr, jts, N, mt);
+            dma_wait();
+            cidx++;
+        }
+    }
+
+    npu_clear_done();
+    npu_counts_t ret = {ldtile, tmul, busy};
+    return ret;
+}
+
 // 软件对照
 void npu_matmul_sw(const int8_t* A, const int8_t* B, int32_t* C,
                    int M, int N, int K) {

@@ -11,10 +11,10 @@
 //    0x0C B_BASE    W  LDTILE 的 B 基址
 //    0x10 C_BASE    W  TMUL 的 C 基址
 //    0x14 M_M1      W  TMUL 的 A/C 行数 M-1（0..M_MAX-1 -> M=1..M_MAX）
-// 3. L0 地址空间（各段独立固定基址，容量参数化）：
-//    0x100..0x1FF   L0A：64 x 4 x int8
-//    0x200..0x20F   L0B：4 x 4 x int8
-//    0x300..0x6FF   L0C：64 x 4 x int32
+// 3. L0 地址空间(各段独立固定基址, 每段 2 bank, 地址高位选 bank):
+//    0x1000..0x11FF L0A: 128 字(2 bank x 64)
+//    0x1200..0x13FF L0B: 128 字(2 bank x 64; 4 字一个 4x4 子块)
+//    0x1400..0x33FF L0C: 512 字(2 bank x 256; 每字 128bit = 4 x int32)
 // 4. DMA 寄存器 (偏移 0x20..0x40) 由 npu_wb 译码后转发给 npu_dma:
 //    0x20 SRC / 0x24 DST / 0x28 CNT / 0x2C SSTR / 0x30 DSTR /
 //    0x34 SD2 / 0x38 CFG / 0x3C CMD / 0x40 STATUS
@@ -23,16 +23,16 @@ module npu_wb #(
     parameter ADDR_WIDTH = 32,
     parameter DATA_WIDTH = 32,
     parameter PE_N       = 4,    // 脉动阵列大小（与 npu_core 一致）
-    parameter L0A_DEPTH  = 64,
-    parameter L0B_DEPTH  = 4,
-    parameter L0C_DEPTH  = 64,
+    parameter L0A_DEPTH = 128,
+    parameter L0B_DEPTH = 128,
+    parameter L0C_DEPTH = 512,
     localparam L0A_DW = PE_N * 8,     // L0A 字宽（A 一行 PE_N 个 int8）
     localparam L0B_DW = PE_N * 8,     // L0B 字宽（B 一行 PE_N 个 int8）
     localparam L0C_DW = PE_N * 32,    // L0C 字宽（C 一行 PE_N 个 int32）
     localparam L0A_AW = $clog2(L0A_DEPTH),
     localparam L0B_AW = $clog2(L0B_DEPTH),
     localparam L0C_AW = $clog2(L0C_DEPTH),
-    localparam M_MAX  = (L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH,
+    localparam M_MAX = ((L0A_DEPTH < L0C_DEPTH) ? L0A_DEPTH : L0C_DEPTH) / 2,
     localparam MM1_W  = $clog2(M_MAX)    // 行数 M-1 位宽
 ) (
     input  wire [ADDR_WIDTH-1:0] wb_adr_i,
@@ -80,9 +80,9 @@ module npu_wb #(
 );
 
   // L0 地址空间：各段独立固定基址，范围由容量参数展开
-  localparam [15:0] L0A_BASE = 16'h0100;
-  localparam [15:0] L0B_BASE = 16'h0200;
-  localparam [15:0] L0C_BASE = 16'h0300;
+  localparam [15:0] L0A_BASE = 16'h1000;
+  localparam [15:0] L0B_BASE = 16'h1200;
+  localparam [15:0] L0C_BASE = 16'h1400;
   localparam [15:0] L0A_END  = L0A_BASE + L0A_DEPTH * PE_N;
   localparam [15:0] L0B_END  = L0B_BASE + L0B_DEPTH * PE_N;
   localparam [15:0] L0C_END  = L0C_BASE + L0C_DEPTH * PE_N * 4;

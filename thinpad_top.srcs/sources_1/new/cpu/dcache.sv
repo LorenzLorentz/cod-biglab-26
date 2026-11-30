@@ -39,7 +39,12 @@ module dcache #(
     // store buffer forwarding
     input logic [31:0] merge_addr_i,
     input logic [31:0] merge_data_i,
-    output logic [31:0] merge_data_o
+    output logic [31:0] merge_data_o,
+
+    // DMA 写内存 snoop: 命中就更新本行, 避免 CPU 读到 DMA 写之前的旧值
+    input logic snp_valid_i,
+    input logic [31:0] snp_addr_i,
+    input logic [31:0] snp_data_i
 );
     // 三部分之间的接口信号
     // cache <-> bus
@@ -89,6 +94,12 @@ module dcache #(
     assign fill_idx = fill_addr[INDEX_BITS+1:2];
     assign fill_tag = fill_addr[31:INDEX_BITS+2];
 
+    // DMA 写 snoop 的索引/Tag
+    logic [INDEX_BITS-1:0] snp_idx;
+    logic [TAG_W-1:0] snp_tag;
+    assign snp_idx = snp_addr_i[INDEX_BITS+1:2];
+    assign snp_tag = snp_addr_i[31:INDEX_BITS+2];
+
     // cache 写入与更新
     logic [31:0] byte_mask;
     logic [31:0] line_merged;
@@ -115,6 +126,11 @@ module dcache #(
                     valid[fill_idx] <= 1'b1;
                     tag_arr[fill_idx] <= fill_tag;
                     data_arr[fill_idx] <= fill_data;
+                end
+
+                if (snp_valid_i && !bypass && (snp_addr_i[31:23] == 9'h100)
+                    && valid[snp_idx] && (tag_arr[snp_idx] == snp_tag)) begin
+                    data_arr[snp_idx] <= snp_data_i;
                 end
             end
         end
@@ -401,4 +417,5 @@ module dcache #(
         page_fault_o = bus_resp_valid && bus_resp_pf;
         access_fault_o = bus_resp_valid && bus_resp_af;
     end
+
 endmodule

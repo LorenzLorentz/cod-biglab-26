@@ -41,8 +41,8 @@ python3 -I "$HERE/bin2hex.py" "$HERE/bench.bin" "$BUILD/bench.hex"
 # 2. 生成 CFG
 case "$VER" in
   v1) VI=0 ;; v2) VI=1 ;; v3a) VI=2 ;; v3b) VI=3 ;; v3c) VI=4 ;;
-  v3d) VI=5 ;; v3e) VI=6 ;; best) VI=7 ;;
-  *) echo "bad --ver $VER (v1|v2|v3a-v3e|best|micro)" >&2; exit 2 ;;
+  v4) VI=5 ;; v3e) VI=6 ;; best) VI=7 ;;
+  *) echo "bad --ver $VER (v1|v2|v3a-v3c|v3e|v4|best|micro)" >&2; exit 2 ;;
 esac
 case "$SIZE" in
   4) SI=0 ;; 8) SI=1 ;; 16) SI=2 ;; 32) SI=3 ;; 64) SI=4 ;;
