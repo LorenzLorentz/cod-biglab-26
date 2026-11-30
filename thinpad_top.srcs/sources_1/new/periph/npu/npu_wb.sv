@@ -15,6 +15,9 @@
 //    0x100..0x1FF   L0A：64 x 4 x int8
 //    0x200..0x20F   L0B：4 x 4 x int8
 //    0x300..0x6FF   L0C：64 x 4 x int32
+// 4. DMA 寄存器 (偏移 0x20..0x40) 由 npu_wb 译码后转发给 npu_dma:
+//    0x20 SRC / 0x24 DST / 0x28 CNT / 0x2C SSTR / 0x30 DSTR /
+//    0x34 SD2 / 0x38 CFG / 0x3C CMD / 0x40 STATUS
 
 module npu_wb #(
     parameter ADDR_WIDTH = 32,
@@ -66,7 +69,14 @@ module npu_wb #(
     output wire [L0B_DW-1:0]     bw_data,
     output wire                  cr_valid,
     output wire [L0C_AW-1:0]     cr_addr,        // L0C 字地址（外部换算，lane 选择在 wb 侧）
-    input  wire [L0C_DW-1:0]     cr_data         // L0C 完整一行（PE_N 个 int32）
+    input  wire [L0C_DW-1:0]     cr_data,        // L0C 完整一行（PE_N 个 int32）
+
+    // DMA 配置寄存器接口
+    output logic dma_cfg_we,
+    output logic [5:0] dma_cfg_addr,
+    output logic [31:0] dma_cfg_wdata,
+    output logic dma_cfg_rd,
+    input  logic [31:0] dma_cfg_rdata
 );
 
   // L0 地址空间：各段独立固定基址，范围由容量参数展开
@@ -137,6 +147,13 @@ module npu_wb #(
   wire in_l0b = (wb_adr_i[15:0] >= L0B_BASE) & (wb_adr_i[15:0] < L0B_END);
   wire in_l0c = (wb_adr_i[15:0] >= L0C_BASE) & (wb_adr_i[15:0] < L0C_END);
 
+    // DMA 寄存器译码
+    wire dma_sel = (wb_adr_i[15:0] >= 16'h0020) & (wb_adr_i[15:0] <= 16'h0040);
+    assign dma_cfg_we = req & wb_we_i & dma_sel;
+    assign dma_cfg_addr = wb_adr_i[5:0] - 6'h20;
+    assign dma_cfg_wdata = wb_dat_i;
+    assign dma_cfg_rd = req & ~wb_we_i & dma_sel;
+
   // L0A/L0B 写入
   // 注：此处的实现假设了 PE_N 等于 4；
   // 当 PE_N 大于 4 时，一次只能写入 A/B 一行的一部分，这里的逻辑需要修改
@@ -182,8 +199,9 @@ module npu_wb #(
 
   // ============ ACK ============
   // 读执行拍：STATUS 读 = req；L0C 读 = l0c_rd_hs（可能因仲裁挂起而延迟）
-  wire is_status_rd = req & ~wb_we_i & (wb_adr_i[15:0] == 16'h0004);
-  wire rd_exec = wb_we_i ? 1'b0 : (is_status_rd ? req : l0c_rd_hs);   // L0C 读 = 握手拍
+    wire is_status_rd = req & ~wb_we_i & (wb_adr_i[15:0] == 16'h0004);
+    wire is_dma_rd    = req & ~wb_we_i & dma_sel;
+    wire rd_exec = wb_we_i ? 1'b0 : ((is_status_rd | is_dma_rd) ? req : l0c_rd_hs);   // L0C 读 = 握手拍
 
   reg rd_exec_reg;
   always_ff @(posedge clk_i) begin
@@ -207,12 +225,14 @@ module npu_wb #(
 
   reg [DATA_WIDTH-1:0] dat_reg;
   always_ff @(posedge clk_i) begin
-    if (rd_exec_reg) begin
-      if (wb_adr_i[15:0] == 16'h0004)
-        dat_reg <= {30'b0, status_done, core_busy};
-      else
-        dat_reg <= cr_lane_shift[31:0];   // L0C 读结果（发读后 1 拍有效）
-    end
+        if (rd_exec_reg) begin
+            if (wb_adr_i[15:0] == 16'h0004)
+                dat_reg <= {30'b0, status_done, core_busy};
+            else if (dma_sel)
+                dat_reg <= dma_cfg_rdata; // DMA STATUS (busy/done/err)
+            else
+                dat_reg <= cr_lane_shift[31:0];   // L0C 读结果（发读后 1 拍有效）
+        end
   end
   assign wb_dat_o = dat_reg;
 
