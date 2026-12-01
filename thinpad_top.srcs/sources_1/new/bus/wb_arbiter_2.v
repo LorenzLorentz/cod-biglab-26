@@ -45,6 +45,7 @@ module wb_arbiter_2 #
     output wire [DATA_WIDTH-1:0]   wbm0_dat_o,    // DAT_O() data out
     input  wire                    wbm0_we_i,     // WE_I write enable input
     input  wire [SELECT_WIDTH-1:0] wbm0_sel_i,    // SEL_I() select input
+    input  wire [2:0]              wbm0_cti_i,    // CTI_I cycle type
     input  wire                    wbm0_stb_i,    // STB_I strobe input
     output wire                    wbm0_ack_o,    // ACK_O acknowledge output
     output wire                    wbm0_err_o,    // ERR_O error output
@@ -59,6 +60,7 @@ module wb_arbiter_2 #
     output wire [DATA_WIDTH-1:0]   wbm1_dat_o,    // DAT_O() data out
     input  wire                    wbm1_we_i,     // WE_I write enable input
     input  wire [SELECT_WIDTH-1:0] wbm1_sel_i,    // SEL_I() select input
+    input  wire [2:0]              wbm1_cti_i,    // CTI_I cycle type
     input  wire                    wbm1_stb_i,    // STB_I strobe input
     output wire                    wbm1_ack_o,    // ACK_O acknowledge output
     output wire                    wbm1_err_o,    // ERR_O error output
@@ -73,6 +75,7 @@ module wb_arbiter_2 #
     output wire [DATA_WIDTH-1:0]   wbs_dat_o,     // DAT_O() data out
     output wire                    wbs_we_o,      // WE_O write enable output
     output wire [SELECT_WIDTH-1:0] wbs_sel_o,     // SEL_O() select output
+    output wire [2:0]              wbs_cti_o,     // CTI_O cycle type
     output wire                    wbs_stb_o,     // STB_O strobe output
     input  wire                    wbs_ack_i,     // ACK_I acknowledge input
     input  wire                    wbs_err_i,     // ERR_I error input
@@ -120,6 +123,10 @@ assign wbs_we_o = wbm0_sel ? wbm0_we_i :
 assign wbs_sel_o = wbm0_sel ? wbm0_sel_i :
                    wbm1_sel ? wbm1_sel_i :
                    {SELECT_WIDTH{1'b0}};
+
+assign wbs_cti_o = wbm0_sel ? wbm0_cti_i :
+                   wbm1_sel ? wbm1_cti_i :
+                   3'b000;
 
 assign wbs_stb_o = wbm0_sel ? wbm0_stb_i :
                    wbm1_sel ? wbm1_stb_i :
