@@ -17,6 +17,7 @@ module sv32_wb_channel #(
     output logic ready_o,
     output logic page_fault_o,
     output logic access_fault_o,
+    output logic idle_o,
     input logic cpu_step_i,
 
     output logic wb_req_o, // 同时驱动 Wishbone 的 CYC 和 STB
@@ -52,18 +53,34 @@ module sv32_wb_channel #(
     logic [33:0] paddr_q;
 
     // pte 解析
-    logic pte_v = pte_q[0];
-    logic pte_r = pte_q[1];
-    logic pte_w = pte_q[2];
-    logic pte_x = pte_q[3];
-    logic pte_u = pte_q[4];
-    logic leaf = pte_r || pte_x;
+    logic pte_v;
+    logic pte_r;
+    logic pte_w;
+    logic pte_x;
+    logic pte_u;
+    logic leaf;
+
+    always_comb begin
+        pte_v = pte_q[0];
+        pte_r = pte_q[1];
+        pte_w = pte_q[2];
+        pte_x = pte_q[3];
+        pte_u = pte_q[4];
+        leaf = pte_r || pte_x;
+    end
 
     // 权限检查
-    logic privilege_ok = user_q ? pte_u : (!pte_u || (sum_q && !INSTRUCTION));
-    logic access_ok = INSTRUCTION ? pte_x :
-        we_q ? pte_w : (pte_r || (mxr_q && pte_x));
-    logic misaligned_superpage = root_level_q && (pte_q[19:10] != 10'b0);
+    logic privilege_ok;
+    logic access_ok;
+    logic misaligned_superpage;
+
+    always_comb begin
+        // SUM 允许 S 态读写用户页, 从用户页取指仍会触发缺页异常
+        privilege_ok = user_q ? pte_u : (!pte_u || (sum_q && !INSTRUCTION));
+        // MXR 允许从可执行页读取数据
+        access_ok = INSTRUCTION ? pte_x : (we_q ? pte_w : (pte_r || (mxr_q && pte_x)));
+        misaligned_superpage = root_level_q && (pte_q[19:10] != 10'b0);
+    end
 
     // 总线信号
     assign wb_req_o = (state == READ_PTE) || (state == ACCESS);
@@ -75,6 +92,7 @@ module sv32_wb_channel #(
     assign page_fault_o = (state == PAGE_FAULT);
     assign access_fault_o = (state == ACCESS_FAULT);
     assign ready_o = !req_i || (state == DONE) || page_fault_o || access_fault_o;
+    assign idle_o = (state == IDLE);
 
     // 状态机
     always_ff @(posedge clk_i) begin
@@ -112,6 +130,7 @@ module sv32_wb_channel #(
                 end
 
                 // 检查页表项时释放总线, 下一次访问可以读下级页表或目标地址
+                // 按实验要求跳过 A/D 位更新, 忽略 G 和 RSW
                 CHECK_PTE: begin
                     if (!pte_v || (pte_w && !pte_r)) begin
                         state <= PAGE_FAULT;

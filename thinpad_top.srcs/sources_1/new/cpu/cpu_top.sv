@@ -26,8 +26,10 @@ module cpu_top (
     output logic [1:0] mem_priv,
     output logic mstatus_sum,
     output logic mstatus_mxr,
-
-    input logic timer_irq
+    output logic fence_i_flush,
+    input logic timer_irq,
+    input logic sb_empty,
+    input logic icache_idle
 );
     // 流水线寄存器
     // IF -> ID
@@ -41,6 +43,10 @@ module cpu_top (
         logic [31:0] pc_plus_4; // WB 需要
         logic fetch_exc_valid;
         logic [4:0] fetch_exc_cause;
+
+        // 分支预测
+        logic pred_taken;
+        logic [31:0] pred_target;
     } if_id_t;
 
     // ID -> EX
@@ -80,13 +86,19 @@ module cpu_top (
         logic [1:0] wb_sel; // WB 需要
 
         logic [31:0] inst;
-        logic [1:0] csr_op;
-        logic csr_use_imm;
-        logic csr_w_en;
+        logic [1:0] csr_op; // CSR 操作
+        logic csr_use_imm; // 写输入选择
+        logic csr_w_en; // CSR 写使能
         logic is_mret;
         logic is_sfence_vma;
+        logic is_fence_i;
+        logic is_fence;
         logic exc_valid;
         logic [4:0] exc_cause;
+
+        // 分支预测
+        logic pred_taken;
+        logic [31:0] pred_target;
     } id_ex_t;
 
     // EX -> MEM
@@ -112,9 +124,11 @@ module cpu_top (
         logic [31:0] inst;
         logic [1:0] csr_op;
         logic csr_w_en;
-        logic [31:0] csr_wsrc;
+        logic [31:0] csr_wsrc; // CSR 写入源数据
         logic is_mret;
         logic is_sfence_vma;
+        logic is_fence_i;
+        logic is_fence;
         logic exc_valid;
         logic [4:0] exc_cause;
     } ex_mem_t;
@@ -161,7 +175,13 @@ module cpu_top (
     logic pc_stall;
     logic if_id_stall;
     logic global_stall;
-    assign global_stall = (inst_req && !inst_ready) || (mem_req  && !mem_ready);
+    logic fence_i_pending;
+    logic fence_pending;
+
+    assign global_stall = (inst_req && !inst_ready) || (mem_req && !mem_ready)
+        // fence.i 等 store buffer 排空, 并且 I-cache 没有在途取指
+        || (fence_i_pending && !(sb_empty && icache_idle))
+        || (fence_pending && !sb_empty); // fence 等 store buffer 排空
 
     // flush
     logic if_id_flush;
@@ -183,10 +203,18 @@ module cpu_top (
     logic [31:0] pc_plus_4;
     logic [31:0] pc_next;
 
+    // 分支预测
+    logic if_pred_taken;
+    logic [31:0] if_pred_target;
+    logic redirect_mispredict;
+    logic [31:0] redirect_actual_target;
+    logic bpu_update_valid;
+
     assign pc_plus_4 = pc + 4;
-    // pc_sel: 0 -> pc_plus_4; 1 -> redirect_target
+    // 优先级: MEM 重定向 > 预测错误重定向 > 预测的下一条 PC > pc + 4
     assign pc_next = mem_redirect_taken ? mem_redirect_target
-        : redirect_taken ? redirect_target : pc_plus_4;
+        : redirect_mispredict ? redirect_actual_target
+        : if_pred_taken ? if_pred_target : pc_plus_4;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -210,6 +238,8 @@ module cpu_top (
         if_id_next.fetch_exc_valid = inst_page_fault || inst_access_fault;
         if_id_next.fetch_exc_cause = inst_access_fault
             ? EXC_INST_ACCESS : EXC_INST_PAGE;
+        if_id_next.pred_taken = if_pred_taken;
+        if_id_next.pred_target = if_pred_target;
     end
 
     // 2. ID阶段
@@ -226,6 +256,8 @@ module cpu_top (
     logic is_ebreak;
     logic is_mret;
     logic is_sfence_vma;
+    logic is_fence_i;
+    logic is_fence;
     logic illegal;
     logic id_exc_valid;
     logic [4:0] id_exc_cause;
@@ -271,6 +303,8 @@ module cpu_top (
         .is_ebreak(is_ebreak),
         .is_mret(is_mret),
         .is_sfence_vma(is_sfence_vma),
+        .is_fence_i(is_fence_i),
+        .is_fence(is_fence),
         .illegal(illegal)
     );
 
@@ -302,6 +336,7 @@ module cpu_top (
     assign pc_stall = load_use_hazard && !mem_redirect_taken;
     assign if_id_stall = pc_stall;
 
+    // 异常处理
     always_comb begin
         id_exc_valid = 1'b0;
         id_exc_cause = 5'd0;
@@ -336,14 +371,23 @@ module cpu_top (
         id_ex_next.inst = if_id.inst;
         id_ex_next.is_mret = is_mret;
         id_ex_next.is_sfence_vma = is_sfence_vma;
+        id_ex_next.is_fence_i = is_fence_i;
+        id_ex_next.is_fence = is_fence;
         id_ex_next.exc_valid = id_exc_valid;
         id_ex_next.exc_cause = id_exc_cause;
+        id_ex_next.pred_taken = if_id.pred_taken;
+        id_ex_next.pred_target = if_id.pred_target;
     end
 
     // 3. EX 阶段
     // 内部状态
+    // alu
     logic [31:0] alu_a;
     logic [31:0] alu_b;
+    logic [31:0] rf_rdata1_with_forwarding_considered;
+    logic [31:0] rf_rdata2_with_forwarding_considered;
+
+    // br
     logic br_eq;
     logic br_lt;
     logic br_ltu;
@@ -351,12 +395,12 @@ module cpu_top (
     logic redirect_cond;
     logic redirect_taken;
     logic [31:0] redirect_target;
-    logic jump_misalign;
-    logic mem_misalign;
+
+    // 异常
     logic ex_exc_valid;
     logic [4:0] ex_exc_cause;
-    logic [31:0] rf_rdata1_with_forwarding_considered;
-    logic [31:0] rf_rdata2_with_forwarding_considered;
+    logic jump_misalign;
+    logic mem_misalign;
 
     // alu
     // forwarding
@@ -424,15 +468,17 @@ module cpu_top (
         endcase
     end
 
+    // 跳转
     assign redirect_cond = (id_ex.pc_sel == 2'b01) && ((id_ex.br_type == 3'd0) || branch_cond);
     assign redirect_target = id_ex.is_jalr
         ? {ex_mem_next.alu_result[31:1], 1'b0}
         : ex_mem_next.alu_result;
+    assign redirect_taken = redirect_cond && !id_ex.exc_valid && !jump_misalign;
+
+    // 异常处理
     assign jump_misalign = redirect_cond && redirect_target[1];
     assign mem_misalign = id_ex.mem_req && (id_ex.mem_sel == 4'b1111)
         && (ex_mem_next.alu_result[1:0] != 2'b00);
-    assign redirect_taken = redirect_cond && !id_ex.exc_valid && !jump_misalign;
-
     always_comb begin
         ex_exc_valid = id_ex.exc_valid;
         ex_exc_cause = id_ex.exc_cause;
@@ -446,10 +492,33 @@ module cpu_top (
         end
     end
 
-    // flush
-    assign if_id_flush = redirect_taken || mem_redirect_taken;
-    assign id_ex_flush = redirect_taken || load_use_hazard || mem_redirect_taken;
+    // 实际分支预测结果
+    assign redirect_actual_target = redirect_taken ? redirect_target : id_ex.pc_plus_4;
+    assign redirect_mispredict = (id_ex.pred_taken != redirect_taken) // 不需要跳转
+        || (redirect_taken && (id_ex.pred_target != redirect_target)); // 跳转错位置
+    assign bpu_update_valid = (id_ex.pc_sel == 2'b01)
+        && !id_ex.exc_valid
+        && !mem_redirect_taken
+        && !jump_misalign
+        && !global_stall; // 避免同一条指令被重复训练
+
+    // flush; 预测正确时不冲刷
+    assign if_id_flush = redirect_mispredict || mem_redirect_taken;
+    assign id_ex_flush = redirect_mispredict || load_use_hazard || mem_redirect_taken;
     assign ex_mem_flush = mem_redirect_taken;
+
+    // 分支预测器
+    branch_predictor u_branch_predictor (
+        .clk(clk),
+        .rst(rst),
+        .fetch_pc(pc),
+        .pred_taken(if_pred_taken),
+        .pred_target(if_pred_target),
+        .update_valid(bpu_update_valid),
+        .update_pc(id_ex.pc),
+        .update_taken(redirect_taken),
+        .update_target(redirect_target)
+    );
 
     // 传递
     always_comb begin
@@ -471,6 +540,8 @@ module cpu_top (
             : rf_rdata1_with_forwarding_considered;
         ex_mem_next.is_mret = id_ex.is_mret;
         ex_mem_next.is_sfence_vma = id_ex.is_sfence_vma;
+        ex_mem_next.is_fence_i = id_ex.is_fence_i;
+        ex_mem_next.is_fence = id_ex.is_fence;
         ex_mem_next.exc_valid = ex_exc_valid;
         ex_mem_next.exc_cause = ex_exc_cause;
     end
@@ -478,6 +549,8 @@ module cpu_top (
     // 4. MEM 阶段
     // 内部状态
     logic [31:0] mem_rdata_with_alignment_considered;
+
+    // 异常处理
     logic [31:0] csr_rdata;
     logic csr_illegal;
     logic csr_taken;
@@ -488,6 +561,7 @@ module cpu_top (
     logic [31:0] trap_target;
     logic mret_taken;
     logic sfence_taken;
+    logic fence_i_taken;
     logic [31:0] mret_target;
 
     assign mem_req = ex_mem.mem_req && !ex_mem.exc_valid;
@@ -503,7 +577,7 @@ module cpu_top (
         ? (ex_mem.mem_sel << ex_mem.alu_result[1:0])
         : ex_mem.mem_sel; // <- 只支持 LB 和 SB 的非对齐访问
 
-    // wb_sel: 0 -> mem_rdata (LB 符号扩展 / LW 整字); 1 -> alu_result; 2 -> pc + 4
+    // wb_sel: 0 -> mem_rdata (LB 符号扩展 / LW 整字); 1 -> alu_result; 2 -> pc + 4; 3 -> csr_rdata
     // LB 情形, 处理对齐
     always_comb begin
         mem_rdata_with_alignment_considered = '0;
@@ -522,6 +596,7 @@ module cpu_top (
         (ex_mem.wb_sel == 2'b01) ? ex_mem.alu_result :
         (ex_mem.wb_sel == 2'b10) ? ex_mem.pc_plus_4 : csr_rdata;
 
+    // 异常处理
     always_comb begin
         mem_exc_valid = ex_mem.exc_valid;
         mem_exc_cause = ex_mem.exc_cause;
@@ -538,6 +613,7 @@ module cpu_top (
         end
     end
 
+    // 异常附加值
     always_comb begin
         case (mem_exc_cause)
             EXC_INST_MISALIGN: mem_exc_tval = {ex_mem.alu_result[31:1], 1'b0};
@@ -560,7 +636,18 @@ module cpu_top (
     assign sfence_taken = ex_mem.is_sfence_vma && !mem_exc_valid;
     assign csr_taken = (ex_mem.csr_op != 2'b00) && !mem_exc_valid;
 
-    assign mem_redirect_taken = trap_taken || mret_taken || sfence_taken || csr_taken;
+    // fence.i: 当 store buffer 排空, 且 I-cache 没有在途取指, 清 I-cache
+    assign fence_i_pending = ex_mem.is_fence_i && !mem_exc_valid;
+    assign fence_i_taken = fence_i_pending && sb_empty && icache_idle;
+    assign fence_i_flush = fence_i_taken;
+
+    // fence: 当 store buffer 排空, 顺序执行, 不重定向
+    assign fence_pending = ex_mem.is_fence && !mem_exc_valid;
+
+    // 异常相关强行跳转
+    assign mem_redirect_taken = trap_taken || mret_taken || sfence_taken || csr_taken
+        || fence_i_taken;
+    // sfence.vma / csr / fence.i 不改控制流, 都重取 pc + 4
     assign mem_redirect_target = trap_taken ? trap_target
         : mret_taken ? mret_target : ex_mem.pc_plus_4;
 
@@ -602,7 +689,8 @@ module cpu_top (
     // verilog_lint: waive-start parameter-name-style
     localparam if_id_t IF_ID_NOP = '{
         inst: 32'h0000_0013, valid: 1'b0, pc: '0, pc_plus_4: '0,
-        fetch_exc_valid: 1'b0, fetch_exc_cause: '0
+        fetch_exc_valid: 1'b0, fetch_exc_cause: '0,
+        pred_taken: 1'b0, pred_target: '0
     };
     // verilog_lint: waive-stop parameter-name-style
     always_ff @(posedge clk) begin
