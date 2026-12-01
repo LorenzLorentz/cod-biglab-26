@@ -46,7 +46,8 @@ module uart_controller #(
   // uart receiver
   logic rxd_data_ready;
   logic [7:0] rxd_data;
-  wire rxd_clear = rst_i || rxd_data_ready;
+  logic rxd_clear;
+  assign rxd_clear = rst_i || rxd_data_ready;
 
   async_receiver #(
       .ClkFrequency(CLK_FREQ),
@@ -59,11 +60,16 @@ module uart_controller #(
       .RxD_data      (rxd_data)
   );
 
+  // bug fix: 锁存已接收完成的字节, 避免下一帧开始移位时覆盖 RxD_data 导致读出脏数据
+  logic [7:0] rxd_hold;
+
   /*-- internal registers --*/
-  logic [7:0] rx_byte;
   logic rx_valid;
-  wire wb_req = wb_cyc_i && wb_stb_i && !wb_ack_o;
-  wire read_data = wb_req && !wb_we_i && wb_adr_i[7:0] == REG_DATA && (|wb_sel_i);
+  logic wb_req;
+  logic read_data;
+
+  assign wb_req = wb_cyc_i && wb_stb_i && !wb_ack_o;
+  assign read_data = wb_req && !wb_we_i && wb_adr_i[7:0] == REG_DATA && (|wb_sel_i);
   wire [7:0] reg_status = {2'b0, ~txd_busy, 4'b0, rx_valid};
 
   /*-- wishbone fsm --*/
@@ -103,9 +109,9 @@ module uart_controller #(
   always_ff @(posedge clk_i) begin
     if(rst_i) begin
       rx_valid <= 0;  // clear rxd to initialize dataready
-      rx_byte <= '0;
+      rxd_hold <= '0;
     end else if (rxd_data_ready && (!rx_valid || read_data)) begin
-      rx_byte <= rxd_data;
+      rxd_hold <= rxd_data;
       rx_valid <= 1;
     end else if (read_data) begin
       rx_valid <= 0;
@@ -117,7 +123,7 @@ module uart_controller #(
       case (wb_adr_i[7:0])
         REG_DATA: begin
           for (int i = 0; i < DATA_WIDTH/8; i++) begin
-            if (wb_sel_i[i]) wb_dat_o[i*8 +: 8] <= rx_byte;
+            if (wb_sel_i[i]) wb_dat_o[i*8 +: 8] <= rxd_hold;
           end
         end
 

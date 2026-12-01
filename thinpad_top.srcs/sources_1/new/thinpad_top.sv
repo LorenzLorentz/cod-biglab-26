@@ -82,13 +82,12 @@ module thinpad_top (
 
     /* =========== Demo code begin =========== */
 
-    // PLL 分频示例
-    logic locked, clk_10M, clk_20M;
+    logic locked, clk_cpu, clk_20M;
     pll_example clock_gen (
         // Clock in ports
         .clk_in1(clk_50M),  // 外部时钟输入
         // Clock out ports
-        .clk_out1(clk_10M),  // 时钟输出 1，频率在 IP 配置界面中设置
+        .clk_out1(clk_cpu),  // 时钟输出 1，频率在 IP 配置界面中设置
         .clk_out2(clk_20M),  // 时钟输出 2，频率在 IP 配置界面中设置
         // Status and control signals
         .reset(reset_btn),  // PLL 复位输入
@@ -96,18 +95,17 @@ module thinpad_top (
                         // 后级电路复位信号应当由它生成（见下）
     );
 
-    logic reset_of_clk10M;
-    // 异步复位，同步释放，将 locked 信号转为后级电路的复位 reset_of_clk10M
-    always_ff @(posedge clk_10M or negedge locked) begin
-        if (~locked) reset_of_clk10M <= 1'b1;
-        else reset_of_clk10M <= 1'b0;
+    logic reset_of_clk_cpu;
+    always_ff @(posedge clk_cpu or negedge locked) begin
+        if (~locked) reset_of_clk_cpu <= 1'b1;
+        else reset_of_clk_cpu <= 1'b0;
     end
 
     /* =========== Demo code end =========== */
 
     // 时钟和重置信号
-    wire sys_clk = clk_10M;
-    wire sys_rst = reset_of_clk10M;
+    wire sys_clk = clk_cpu;
+    wire sys_rst = reset_of_clk_cpu;
 
     // cpu
     logic cpu_inst_req;
@@ -132,6 +130,9 @@ module thinpad_top (
     logic [1:0] cpu_mem_priv;
     logic cpu_mstatus_sum;
     logic cpu_mstatus_mxr;
+    logic cpu_fence_i_flush;
+    logic cpu_sb_empty;
+    logic cpu_icache_busy;
 
     logic timer_irq;
 
@@ -158,7 +159,105 @@ module thinpad_top (
         .mem_priv(cpu_mem_priv),
         .mstatus_sum(cpu_mstatus_sum),
         .mstatus_mxr(cpu_mstatus_mxr),
-        .timer_irq(timer_irq)
+        .fence_i_flush(cpu_fence_i_flush),
+        .timer_irq(timer_irq),
+        .sb_empty(cpu_sb_empty),
+        .icache_idle(!cpu_icache_busy)
+    );
+
+    // I-Cache
+    logic wb_inst_req;
+    logic [31:0] wb_inst_addr;
+    logic [31:0] wb_inst_rdata;
+    logic wb_inst_ready;
+    logic wb_inst_page_fault;
+    logic wb_inst_access_fault;
+    logic wb_inst_idle;
+
+    icache u_icache (
+        .clk(sys_clk),
+        .rst(sys_rst),
+        .satp_i(cpu_satp),
+        .flush_i(cpu_fence_i_flush),
+        .req_i(cpu_inst_req),
+        .addr_i(cpu_inst_addr),
+        .rdata_o(cpu_inst_data),
+        .ready_o(cpu_inst_ready),
+        .page_fault_o(cpu_inst_page_fault),
+        .access_fault_o(cpu_inst_access_fault),
+        .wb_req_o(wb_inst_req),
+        .wb_addr_o(wb_inst_addr),
+        .wb_rdata_i(wb_inst_rdata),
+        .wb_ready_i(wb_inst_ready),
+        .wb_idle_i(wb_inst_idle),
+        .wb_page_fault_i(wb_inst_page_fault),
+        .wb_access_fault_i(wb_inst_access_fault),
+        .busy_o(cpu_icache_busy),
+        .merge_addr_o(ic_merge_addr),
+        .merge_data_o(ic_merge_data),
+        .merge_data_i(dc_merge_data),
+        .st_req_i(dc_snoop_valid),
+        .st_addr_i(dc_snoop_addr)
+    );
+
+    // D-Cache
+    logic wb_mem_req;
+    logic wb_mem_we;
+    logic [3:0] wb_mem_sel;
+    logic [31:0] wb_mem_addr;
+    logic [31:0] wb_mem_wdata;
+    logic [31:0] wb_mem_rdata;
+    logic wb_mem_ready;
+    logic wb_mem_page_fault;
+    logic wb_mem_access_fault;
+    logic wb_mem_idle;
+    logic cpu_step;
+    logic dc_snoop_valid;
+    logic [31:0] dc_snoop_addr;
+    logic [31:0] ic_merge_addr;
+    logic [31:0] ic_merge_data;
+    logic [31:0] dc_merge_data;
+    logic npu_dma_snp_valid;
+    logic [31:0] npu_dma_snp_addr;
+    logic [31:0] npu_dma_snp_data;
+
+    assign cpu_step = cpu_inst_ready && cpu_mem_ready;
+
+    dcache u_dcache (
+        .clk(sys_clk),
+        .rst(sys_rst),
+        .satp_i(cpu_satp),
+        .cpu_step_i(cpu_step),
+        .req_i(cpu_mem_req),
+        .we_i(cpu_mem_we),
+        .sel_i(cpu_mem_sel),
+        .addr_i(cpu_mem_addr),
+        .wdata_i(cpu_mem_wdata),
+        .rdata_o(cpu_mem_rdata),
+        .ready_o(cpu_mem_ready),
+        .page_fault_o(cpu_mem_page_fault),
+        .access_fault_o(cpu_mem_access_fault),
+        .wb_req_o(wb_mem_req),
+        .wb_we_o(wb_mem_we),
+        .wb_sel_o(wb_mem_sel),
+        .wb_addr_o(wb_mem_addr),
+        .wb_wdata_o(wb_mem_wdata),
+        .wb_rdata_i(wb_mem_rdata),
+        .wb_ready_i(wb_mem_ready),
+        .wb_idle_i(wb_mem_idle),
+        .wb_page_fault_i(wb_mem_page_fault),
+        .wb_access_fault_i(wb_mem_access_fault),
+        .sb_empty_o(cpu_sb_empty),
+        .snoop_valid_o(dc_snoop_valid),
+        .snoop_addr_o(dc_snoop_addr),
+        .merge_addr_i(ic_merge_addr),
+        .merge_data_i(ic_merge_data),
+        .merge_data_o(dc_merge_data),
+
+        // DMA 写内存 snoop
+        .snp_valid_i(npu_dma_snp_valid),
+        .snp_addr_i(npu_dma_snp_addr),
+        .snp_data_i(npu_dma_snp_data)
     );
 
     // 总线
@@ -172,6 +271,28 @@ module thinpad_top (
     logic [3:0] wbm_sel_o; // master -> slave: 哪些字节有效
     logic wbm_we_o; // master -> slave: 读写使能, 1 写 0 读
 
+    // NPU DMA 的 Wishbone master（第二个总线 master）
+    logic npu_dma_cyc_o;
+    logic npu_dma_stb_o;
+    logic npu_dma_ack_i;
+    logic npu_dma_err_i;
+    logic [31:0] npu_dma_adr_o;
+    logic [31:0] npu_dma_wdata_o;
+    logic [31:0] npu_dma_rdata_i;
+    logic [3:0] npu_dma_sel_o;
+    logic npu_dma_we_o;
+
+    // 两个 master 仲裁后的总线
+    logic bus_cyc_o;
+    logic bus_stb_o;
+    logic bus_ack_i;
+    logic bus_err_i;
+    logic [31:0] bus_adr_o;
+    logic [31:0] bus_wdata_o;
+    logic [31:0] bus_rdata_i;
+    logic [3:0] bus_sel_o;
+    logic bus_we_o;
+
     wb_master u_wb_master (
         .clk_i(sys_clk),
         .rst_i(sys_rst),
@@ -180,21 +301,23 @@ module thinpad_top (
         .mem_priv_i(cpu_mem_priv),
         .sum_i(cpu_mstatus_sum),
         .mxr_i(cpu_mstatus_mxr),
-        .inst_req_i(cpu_inst_req),
-        .inst_addr_i(cpu_inst_addr),
-        .inst_rdata_o(cpu_inst_data),
-        .inst_ready_o(cpu_inst_ready),
-        .inst_page_fault_o(cpu_inst_page_fault),
-        .inst_access_fault_o(cpu_inst_access_fault),
-        .mem_req_i(cpu_mem_req),
-        .mem_we_i(cpu_mem_we),
-        .mem_sel_i(cpu_mem_sel),
-        .mem_addr_i(cpu_mem_addr),
-        .mem_wdata_i(cpu_mem_wdata),
-        .mem_rdata_o(cpu_mem_rdata),
-        .mem_ready_o(cpu_mem_ready),
-        .mem_page_fault_o(cpu_mem_page_fault),
-        .mem_access_fault_o(cpu_mem_access_fault),
+        .inst_req_i(wb_inst_req),
+        .inst_addr_i(wb_inst_addr),
+        .inst_rdata_o(wb_inst_rdata),
+        .inst_ready_o(wb_inst_ready),
+        .inst_page_fault_o(wb_inst_page_fault),
+        .inst_access_fault_o(wb_inst_access_fault),
+        .inst_idle_o(wb_inst_idle),
+        .mem_req_i(wb_mem_req),
+        .mem_we_i(wb_mem_we),
+        .mem_sel_i(wb_mem_sel),
+        .mem_addr_i(wb_mem_addr),
+        .mem_wdata_i(wb_mem_wdata),
+        .mem_rdata_o(wb_mem_rdata),
+        .mem_ready_o(wb_mem_ready),
+        .mem_page_fault_o(wb_mem_page_fault),
+        .mem_access_fault_o(wb_mem_access_fault),
+        .mem_idle_o(wb_mem_idle),
         .wb_cyc_o(wbm_cyc_o),
         .wb_stb_o(wbm_stb_o),
         .wb_ack_i(wbm_ack_i),
@@ -204,6 +327,59 @@ module thinpad_top (
         .wb_dat_i(wbm_rdata_i),
         .wb_sel_o(wbm_sel_o),
         .wb_we_o(wbm_we_o)
+    );
+
+    // NPU DMA 写内存的 snoop
+    assign npu_dma_snp_valid = npu_dma_we_o & npu_dma_ack_i;
+    assign npu_dma_snp_addr = npu_dma_adr_o;
+    assign npu_dma_snp_data = npu_dma_wdata_o;
+
+    // CPU 与 NPU DMA 的总线仲裁
+    wb_arbiter_2 #(
+        .DATA_WIDTH(32),
+        .ADDR_WIDTH(32),
+        .SELECT_WIDTH(4),
+        .ARB_TYPE_ROUND_ROBIN(1),
+        .ARB_LSB_HIGH_PRIORITY(1)
+    ) u_bus_arbiter (
+        .clk(sys_clk),
+        .rst(sys_rst),
+
+        // master 0: CPU
+        .wbm0_adr_i(wbm_adr_o),
+        .wbm0_dat_i(wbm_wdata_o),
+        .wbm0_dat_o(wbm_rdata_i),
+        .wbm0_we_i (wbm_we_o),
+        .wbm0_sel_i(wbm_sel_o),
+        .wbm0_stb_i(wbm_stb_o),
+        .wbm0_ack_o(wbm_ack_i),
+        .wbm0_err_o(wbm_err_i),
+        .wbm0_rty_o(),
+        .wbm0_cyc_i(wbm_cyc_o),
+
+        // master 1: NPU DMA
+        .wbm1_adr_i(npu_dma_adr_o),
+        .wbm1_dat_i(npu_dma_wdata_o),
+        .wbm1_dat_o(npu_dma_rdata_i),
+        .wbm1_we_i (npu_dma_we_o),
+        .wbm1_sel_i(npu_dma_sel_o),
+        .wbm1_stb_i(npu_dma_stb_o),
+        .wbm1_ack_o(npu_dma_ack_i),
+        .wbm1_err_o(npu_dma_err_i),
+        .wbm1_rty_o(),
+        .wbm1_cyc_i(npu_dma_cyc_o),
+
+        // 仲裁后的总线，接 wb_mux_5
+        .wbs_adr_o(bus_adr_o),
+        .wbs_dat_i(bus_rdata_i),
+        .wbs_dat_o(bus_wdata_o),
+        .wbs_we_o (bus_we_o),
+        .wbs_sel_o(bus_sel_o),
+        .wbs_stb_o(bus_stb_o),
+        .wbs_ack_i(bus_ack_i),
+        .wbs_err_i(bus_err_i),
+        .wbs_rty_i(1'b0),
+        .wbs_cyc_o(bus_cyc_o)
     );
 
     /* =========== lab4 MUX begin =========== */
@@ -257,17 +433,17 @@ module thinpad_top (
         .clk(sys_clk),
         .rst(sys_rst),
 
-        // Master interface (to lab4 master)
-        .wbm_adr_i(wbm_adr_o),
-        .wbm_dat_i(wbm_wdata_o),
-        .wbm_dat_o(wbm_rdata_i),
-        .wbm_we_i (wbm_we_o),
-        .wbm_sel_i(wbm_sel_o),
-        .wbm_stb_i(wbm_stb_o),
-        .wbm_ack_o(wbm_ack_i),
-        .wbm_err_o(wbm_err_i),
+        // Master interface (arbitrated CPU + NPU DMA)
+        .wbm_adr_i(bus_adr_o),
+        .wbm_dat_i(bus_wdata_o),
+        .wbm_dat_o(bus_rdata_i),
+        .wbm_we_i (bus_we_o),
+        .wbm_sel_i(bus_sel_o),
+        .wbm_stb_i(bus_stb_o),
+        .wbm_ack_o(bus_ack_i),
+        .wbm_err_o(bus_err_i),
         .wbm_rty_o(),
-        .wbm_cyc_i(wbm_cyc_o),
+        .wbm_cyc_i(bus_cyc_o),
 
         // Slave interface 0 (to BaseRAM controller)
         // Address range: 0x8000_0000 ~ 0x803F_FFFF
@@ -408,7 +584,7 @@ module thinpad_top (
     // 串口控制器模块
     // NOTE: 如果修改系统时钟频率，也需要修改此处的时钟频率参数
     uart_controller #(
-        .CLK_FREQ(10_000_000),
+        .CLK_FREQ(50_000_000),
         .BAUD    (115200)
     ) uart_controller (
         .clk_i(sys_clk),
@@ -442,7 +618,18 @@ module thinpad_top (
         .wb_ack_o(wbs3_ack_i),
         .wb_cyc_i(wbs3_cyc_o),
         .wb_err_o(),
-        .wb_rty_o()
+        .wb_rty_o(),
+
+        // NPU DMA 的 Wishbone master，接顶层仲裁器的 master 1
+        .dma_cyc_o(npu_dma_cyc_o),
+        .dma_stb_o(npu_dma_stb_o),
+        .dma_we_o (npu_dma_we_o),
+        .dma_adr_o(npu_dma_adr_o),
+        .dma_dat_o(npu_dma_wdata_o),
+        .dma_sel_o(npu_dma_sel_o),
+        .dma_ack_i(npu_dma_ack_i),
+        .dma_err_i(npu_dma_err_i),
+        .dma_dat_i(npu_dma_rdata_i)
     );
 
     clint u_clint (
