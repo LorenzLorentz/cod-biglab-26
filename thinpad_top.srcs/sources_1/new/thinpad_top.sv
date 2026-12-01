@@ -339,6 +339,7 @@ module thinpad_top (
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),
         .SELECT_WIDTH(4),
+        .ARB_IDLE_BYPASS(1),
         .ARB_TYPE_ROUND_ROBIN(1),
         .ARB_LSB_HIGH_PRIORITY(1)
     ) u_bus_arbiter (

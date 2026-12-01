@@ -30,7 +30,8 @@ module wb_arbiter_2 #
     parameter ADDR_WIDTH = 32,                    // width of address bus in bits
     parameter SELECT_WIDTH = (DATA_WIDTH/8),      // width of word select bus (1, 2, 4, or 8)
     parameter ARB_TYPE_ROUND_ROBIN = 0,           // select round robin arbitration
-    parameter ARB_LSB_HIGH_PRIORITY = 1           // LSB priority selection
+    parameter ARB_LSB_HIGH_PRIORITY = 1,          // LSB priority selection
+    parameter ARB_IDLE_BYPASS = 0                 // forward a lone request while idle
 )
 (
     input  wire                    clk,
@@ -86,8 +87,10 @@ wire grant_valid;
 assign request[0] = wbm0_cyc_i;
 assign request[1] = wbm1_cyc_i;
 
-wire wbm0_sel = grant[0] & grant_valid;
-wire wbm1_sel = grant[1] & grant_valid;
+// forward a lone request while idle until the grant is registered
+wire idle_bypass = ARB_IDLE_BYPASS && !rst && !grant_valid;
+wire wbm0_sel = (grant[0] & grant_valid) || (idle_bypass && (request == 2'b01));
+wire wbm1_sel = (grant[1] & grant_valid) || (idle_bypass && (request == 2'b10));
 
 // master 0
 assign wbm0_dat_o = wbs_dat_i;
@@ -122,9 +125,7 @@ assign wbs_stb_o = wbm0_sel ? wbm0_stb_i :
                    wbm1_sel ? wbm1_stb_i :
                    1'b0;
 
-assign wbs_cyc_o = wbm0_sel ? 1'b1 :
-                   wbm1_sel ? 1'b1 :
-                   1'b0;
+assign wbs_cyc_o = (wbm0_sel && wbm0_cyc_i) || (wbm1_sel && wbm1_cyc_i);
 
 // arbiter instance
 arbiter #(
