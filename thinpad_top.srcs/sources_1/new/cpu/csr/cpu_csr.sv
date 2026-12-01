@@ -20,6 +20,7 @@ module cpu_csr (
     output logic [31:0] mret_target,
 
     input logic timer_irq,
+    input logic external_irq,
     output logic irq_valid,
     output logic [3:0] irq_cause,
 
@@ -64,7 +65,8 @@ module cpu_csr (
     } priv_mode_t;
 
     typedef enum logic [3:0] {
-        IRQ_M_TIMER = 4'd7
+        IRQ_M_TIMER = 4'd7,
+        IRQ_M_EXTERNAL = 4'd11
     } irq_cause_t;
 
     typedef enum logic [31:0] {
@@ -86,7 +88,9 @@ module cpu_csr (
     } mstatus_t;
 
     typedef struct packed {
-        logic [23:0] zero_31_8;
+        logic [19:0] zero_31_12;
+        logic mei;
+        logic [2:0] zero_10_8;
         logic mti;
         logic [6:0] zero_6_0;
     } mint_t;
@@ -107,6 +111,7 @@ module cpu_csr (
     logic mstatus_mpie;
     logic mstatus_mie;
     logic mie_mti;
+    logic mie_mei;
     logic [29:0] mtvec_base;
     logic mtvec_mode;
     logic [31:0] mscratch;
@@ -132,8 +137,8 @@ module cpu_csr (
         12'b0, mstatus_mxr, mstatus_sum, mstatus_mprv, 4'b0,
         mstatus_mpp, 3'b0, mstatus_mpie, 3'b0, mstatus_mie, 3'b0
     };
-    assign mie = {24'b0, mie_mti, 7'b0};
-    assign mip = {24'b0, timer_irq, 7'b0};
+    assign mie = {20'b0, mie_mei, 3'b0, mie_mti, 7'b0};
+    assign mip = {20'b0, external_irq, 3'b0, timer_irq, 7'b0};
     assign mtvec = {mtvec_base, 1'b0, mtvec_mode};
     assign satp = {satp_mode, 9'b0, satp_ppn};
     assign mem_priv = ((priv_mode == PRIV_M) && mstatus_mprv)
@@ -196,6 +201,7 @@ module cpu_csr (
             mstatus_mpie <= 1'b0;
             mstatus_mie <= 1'b0;
             mie_mti <= 1'b0;
+            mie_mei <= 1'b0;
             mtvec_base <= 30'b0;
             mtvec_mode <= 1'b0;
             mscratch <= 32'b0;
@@ -238,7 +244,10 @@ module cpu_csr (
                     end
                 end
 
-                CSR_MIE: mie_mti <= mie_wdata.mti;
+                CSR_MIE: begin
+                    mie_mti <= mie_wdata.mti;
+                    mie_mei <= mie_wdata.mei;
+                end
 
                 CSR_MTVEC: begin
                     if (!mtvec_wdata.mode[1]) begin
@@ -261,6 +270,10 @@ module cpu_csr (
         : {mtvec_base, 2'b00};
     assign mret_target = {mepc, 2'b00};
 
-    assign irq_valid = mip.mti && mie.mti && ((priv_mode != PRIV_M) || mstatus.mie);
-    assign irq_cause = IRQ_M_TIMER;
+    logic external_irq_req;
+    assign external_irq_req = mip.mei && mie.mei;
+    assign irq_valid = (external_irq_req || (mip.mti && mie.mti))
+        && ((priv_mode != PRIV_M) || mstatus.mie);
+    // 两个中断同时就绪时, 优先处理机器外部中断
+    assign irq_cause = external_irq_req ? IRQ_M_EXTERNAL : IRQ_M_TIMER;
 endmodule

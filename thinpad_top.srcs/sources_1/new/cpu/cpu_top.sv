@@ -28,6 +28,7 @@ module cpu_top (
     output logic mstatus_mxr,
     output logic fence_i_flush,
     input logic timer_irq,
+    input logic external_irq,
     input logic sb_empty,
     input logic icache_idle
 );
@@ -669,6 +670,7 @@ module cpu_top (
         .mret_commit(mret_taken && !global_stall),
         .mret_target(mret_target),
         .timer_irq(timer_irq),
+        .external_irq(external_irq),
         .irq_valid(irq_valid),
         .irq_cause(irq_cause),
         .priv_mode(priv_mode),

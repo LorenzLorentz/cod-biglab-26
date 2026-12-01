@@ -135,6 +135,7 @@ module thinpad_top (
     logic cpu_icache_busy;
 
     logic timer_irq;
+    logic uart_rx_irq;
 
     cpu_top u_cpu (
         .clk(sys_clk),
@@ -161,6 +162,7 @@ module thinpad_top (
         .mstatus_mxr(cpu_mstatus_mxr),
         .fence_i_flush(cpu_fence_i_flush),
         .timer_irq(timer_irq),
+        .external_irq(uart_rx_irq),
         .sb_empty(cpu_sb_empty),
         .icache_idle(!cpu_icache_busy)
     );
@@ -598,6 +600,8 @@ module thinpad_top (
         .wb_dat_o(wbs2_dat_i),
         .wb_sel_i(wbs2_sel_o),
         .wb_we_i (wbs2_we_o),
+
+        .rx_irq_o(uart_rx_irq),
 
         // to UART pins
         .uart_txd_o(txd),

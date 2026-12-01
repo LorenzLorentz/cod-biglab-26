@@ -21,7 +21,8 @@ module uart_controller #(
 
     // uart interface
     output reg uart_txd_o,
-    input  wire uart_rxd_i
+    input  wire uart_rxd_i,
+    output wire rx_irq_o
 );
 
   localparam REG_DATA = 8'h00;
@@ -77,6 +78,7 @@ module uart_controller #(
 
   /*-- internal registers --*/
   wire [7:0] reg_status = {2'b0, ~txd_busy, 4'b0, rx_pending};
+  assign rx_irq_o = rx_pending;
 
   /*-- wishbone fsm --*/
   always_ff @(posedge clk_i) begin
