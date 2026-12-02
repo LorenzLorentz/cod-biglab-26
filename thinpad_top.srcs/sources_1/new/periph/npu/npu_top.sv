@@ -31,6 +31,8 @@ module npu_top #(
     // DMA 的 WM
     output logic dma_cyc_o,
     output logic dma_stb_o,
+    output logic [2:0] dma_cti_o,
+    output logic dma_rd_next_o,
     output logic dma_we_o,
     output logic [31:0] dma_adr_o,
     output logic [31:0] dma_dat_o,
@@ -46,6 +48,7 @@ module npu_top #(
   // npu_wb <-> npu_core 连线
   wire              ldtile_valid, tmul_valid, tmul_acc;
   wire              core_busy, core_done, core_cr_ready;
+  wire              ldtile_ready, tmul_ready;
   wire              aw_valid, bw_valid, cr_valid;
   wire [L0B_AW-1:0] ldtile_base;
   wire [L0A_AW-1:0] tmul_a_base;
@@ -103,6 +106,8 @@ module npu_top #(
       .tmul_c_base  (tmul_c_base),
       .tmul_acc     (tmul_acc),
       .core_busy   (core_busy),
+      .ldtile_ready(ldtile_ready),
+      .tmul_ready  (tmul_ready),
       .core_done   (core_done),
       .core_cr_ready   (core_cr_ready),
 
@@ -140,6 +145,8 @@ module npu_top #(
       .tmul_c_base  (tmul_c_base),
       .tmul_acc     (tmul_acc),
       .cmd_ready   (),
+      .ldtile_ready(ldtile_ready),
+      .tmul_ready  (tmul_ready),
       .busy        (core_busy),
       .done        (core_done),
       .cr_ready    (core_cr_ready),
@@ -185,6 +192,8 @@ module npu_top #(
 
       .wb_cyc_o(dma_cyc_o),
       .wb_stb_o(dma_stb_o),
+      .wb_cti_o(dma_cti_o),
+      .wb_rd_next_o(dma_rd_next_o),
       .wb_we_o(dma_we_o),
       .wb_adr_o(dma_adr_o),
       .wb_dat_o(dma_dat_o),

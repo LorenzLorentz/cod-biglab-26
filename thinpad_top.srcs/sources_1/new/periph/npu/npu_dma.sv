@@ -15,6 +15,8 @@ module npu_dma #(
     // Wishbone master
     output logic wb_cyc_o,
     output logic wb_stb_o,
+    output logic [2:0] wb_cti_o,
+    output logic wb_rd_next_o,
     output logic wb_we_o,
     output logic [31:0] wb_adr_o,
     output logic [31:0] wb_dat_o,
@@ -74,6 +76,7 @@ module npu_dma #(
         D_L0_RD, // 发 L0C 读 (ready-valid)
         D_L0_RD_WAIT, // 收 L0C 读数据
         D_WR, // 4 个 32bit 内存写
+        D_GAP, // 释放总线, 允许 CPU 插入访问
         D_END // 错误结束
     } dma_state_t;
     dma_state_t state;
@@ -87,6 +90,10 @@ module npu_dma #(
     logic [31:0] b1_s, b2_s, b1_d, b2_d;
     logic [1:0] target;
     logic [1:0] lane;
+    logic [5:0] beat_count;
+    logic rd_burst;
+    logic c_pending, c_prefetched;
+    logic [31:0] c_last;
 
     assign busy = (state != D_IDLE);
     assign cfg_rdata = {29'b0, err_q, done_q, busy};
@@ -137,6 +144,28 @@ module npu_dma #(
         end
     end
 
+    // 同一片 SRAM 最多连续传 64 字, 跨片时重新起拍
+    wire [31:0] wr_addr = dst + {28'b0, lane, 2'b00};
+    wire rd_more = (src[31:23] == 9'h100) && (src[31:22] == src_nxt[31:22]) &&
+                   !(&beat_count) && !last_elem;
+    wire rd_incr = rd_more && (src_nxt == src + 32'd4);
+    assign wb_rd_next_o = (state == D_RD) && rd_more && l0_ready;
+    wire wr_sram = (wr_addr[31:23] == 9'h100);
+    // lane 2 写完时读下一行, 最后一个 lane 单独保留给总线
+    wire c_prefetch = (state == D_WR) && (lane == 2'd2) && wb_ack_i && !wb_err_i && !last_elem;
+    wire wr_chain = c_prefetched && (dst_nxt == wr_addr + 32'd4);
+    wire wr_incr = ((lane != 2'd3) || wr_chain) && !(&wr_addr[21:2]) && !(&beat_count);
+
+    always_comb begin
+        wb_cti_o = 3'b000;
+        if (state == D_RD) begin
+            if (rd_incr) wb_cti_o = 3'b010;
+            else if (rd_burst) wb_cti_o = 3'b111;
+        end else if ((state == D_WR) && wr_sram) begin
+            wb_cti_o = wr_incr ? 3'b010 : 3'b111;
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (rst) begin
             src_q <= '0;
@@ -166,7 +195,26 @@ module npu_dma #(
             b1_s <= '0; b2_s <= '0; b1_d <= '0; b2_d <= '0;
             target <= 2'd0;
             lane <= 2'd0;
+            beat_count <= '0;
+            rd_burst <= 1'b0;
+            c_pending <= 1'b0;
+            c_prefetched <= 1'b0;
+            c_last <= '0;
         end else begin
+            c_pending <= c_prefetch && l0c_ready;
+            if (c_pending) cword <= l0c_rdata;
+            if ((state == D_WR) && (lane == 2'd2) && wb_ack_i) begin
+                c_last <= cword[127:96];
+                c_prefetched <= c_prefetch && l0c_ready;
+            end
+            if (((state == D_RD) || (state == D_WR)) && wb_ack_i) begin
+                beat_count <= beat_count + 1'b1;
+                rd_burst <= rd_incr;
+            end else if ((state != D_RD) && (state != D_WR) && (state != D_L0_WR || !rd_burst)) begin
+                beat_count <= '0;
+                rd_burst <= 1'b0;
+            end
+
             // 配置寄存器写
             if (cfg_we) begin
                 case (cfg_addr)
@@ -228,7 +276,7 @@ module npu_dma #(
                 end
 
                 D_RD: begin
-                    if (wb_ack_i) begin
+                    if (wb_ack_i || wb_err_i) begin
                         if (wb_err_i) begin
                             err_q <= 1'b1;
                             state <= D_END;
@@ -246,7 +294,7 @@ module npu_dma #(
                                 b2_s <= b2s_nxt;
                                 b1_d <= b1d_nxt;
                                 b2_d <= b2d_nxt;
-                                state <= D_RD;
+                                if (&beat_count) state <= D_GAP;
                             end
                         end else begin
                             rd_data <= wb_dat_i;
@@ -286,7 +334,7 @@ module npu_dma #(
                 end
 
                 D_WR: begin
-                    if (wb_ack_i) begin
+                    if (wb_ack_i || wb_err_i) begin
                         if (wb_err_i) begin
                             err_q <= 1'b1;
                             state <= D_END;
@@ -304,12 +352,23 @@ module npu_dma #(
                                 b2_s <= b2s_nxt;
                                 b1_d <= b1d_nxt;
                                 b2_d <= b2d_nxt;
-                                state <= D_L0_RD;
+                                if (c_prefetched) begin
+                                    lane <= 2'd0;
+                                    if ((&beat_count) || (&wr_addr[21:2])) state <= D_GAP;
+                                end else begin
+                                    state <= D_L0_RD;
+                                end
                             end
                         end else begin
                             lane <= lane + 2'd1;
+                            if (wr_sram && !wr_incr) state <= D_GAP;
                         end
                     end
+                end
+
+                D_GAP: begin
+                    if (target == 2'd2) state <= D_WR;
+                    else state <= D_RD;
                 end
 
                 D_END: begin
@@ -336,17 +395,19 @@ module npu_dma #(
                 wb_cyc_o = 1'b1;
                 wb_stb_o = 1'b1;
                 wb_adr_o = src;
+                wb_dat_o = src_nxt; // 读拍复用写数据线传下一 SRAM 地址
             end
+            D_L0_WR: wb_cyc_o = rd_burst; // 等 L0 腾出写口时保留 burst, 暂停 STB
             D_WR: begin
                 wb_cyc_o = 1'b1;
                 wb_stb_o = 1'b1;
                 wb_we_o = 1'b1;
-                wb_adr_o = dst + {28'b0, lane, 2'b00};
+                wb_adr_o = wr_addr;
                 case (lane)
                     2'd0: wb_dat_o = cword[31:0];
                     2'd1: wb_dat_o = cword[63:32];
                     2'd2: wb_dat_o = cword[95:64];
-                    default: wb_dat_o = cword[127:96];
+                    default: wb_dat_o = c_last;
                 endcase
             end
             default: ;
@@ -366,8 +427,8 @@ module npu_dma #(
     assign l0b_addr = dst[L0B_AW+1:2];
     assign l0b_wdata = (state == D_L0_WR) ? rd_data : wb_dat_i;
 
-    assign l0c_re = (state == D_L0_RD);
-    assign l0c_addr = src[L0C_AW+3:4];
+    assign l0c_re = (state == D_L0_RD) || c_prefetch;
+    assign l0c_addr = c_prefetch ? src_nxt[L0C_AW+3:4] : src[L0C_AW+3:4];
 
     assign l0_req = ((state == D_RD) && wb_ack_i && !wb_err_i) || (state == D_L0_WR);
     assign l0_target = target[0];

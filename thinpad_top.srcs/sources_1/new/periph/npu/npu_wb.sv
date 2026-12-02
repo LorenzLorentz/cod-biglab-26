@@ -2,22 +2,23 @@
 //
 // 其功能如下：
 // 1. 把 CPU 对 0x2000_0000 的 Wishbone 访问翻译成指令与 L0 读写：
-//    写 CMD 寄存器触发 LDTILE / TMUL；写 A_BASE / B_BASE / C_BASE / m_m1
+//    写 CMD 寄存器将 LDTILE / TMUL 入队；写 A_BASE / B_BASE / C_BASE / m_m1
 //    配置指令参数；写 L0A / L0B 数据端口填充暂存；读 L0C 取回结果。
 // 2. 寄存器映射（基地址 0x2000_0000，掩码 0xFFFF_0000）：
 //    0x00 CMD       W  [0] LDTILE；[1] TMUL；[2] acc
-//    0x04 STATUS    R  [0] busy；[1] done（W1C）
+//    0x04 STATUS    R  [0] busy（队列非空或 core 正在执行）；[1] done（W1C）
 //    0x08 A_BASE    W  TMUL 的 A 基址
 //    0x0C B_BASE    W  LDTILE 的 B 基址
 //    0x10 C_BASE    W  TMUL 的 C 基址
 //    0x14 M_M1      W  TMUL 的 A/C 行数 M-1（0..M_MAX-1 -> M=1..M_MAX）
+//    0x18 CMD_GROUP W  [6:0] A_BASE, [14:8] B_BASE, [24:16] C_BASE, [28:25] 列块数-1, [30] 等待前序指令, [31] acc
 // 3. L0 地址空间(各段独立固定基址, 每段 2 bank, 地址高位选 bank):
 //    0x1000..0x11FF L0A: 128 字(2 bank x 64)
 //    0x1200..0x13FF L0B: 128 字(2 bank x 64; 4 字一个 4x4 子块)
 //    0x1400..0x33FF L0C: 512 字(2 bank x 256; 每字 128bit = 4 x int32)
 // 4. DMA 寄存器 (偏移 0x20..0x40) 由 npu_wb 译码后转发给 npu_dma:
 //    0x20 SRC / 0x24 DST / 0x28 CNT / 0x2C SSTR / 0x30 DSTR /
-//    0x34 SD2 / 0x38 CFG / 0x3C CMD / 0x40 STATUS
+//    0x34 SD2 / 0x38 CFG / 0x3C CMD ([0] 启动, [1] 等待前序指令) / 0x40 STATUS
 
 module npu_wb #(
     parameter ADDR_WIDTH = 32,
@@ -57,6 +58,8 @@ module npu_wb #(
     output wire [MM1_W-1:0]      tmul_m_m1,
     output wire [L0C_AW-1:0]     tmul_c_base,
     output wire                  tmul_acc,
+    input  wire                  ldtile_ready,
+    input  wire                  tmul_ready,
     input  wire                  core_busy,
     input  wire                  core_done,
     input  wire                  core_cr_ready,      // L0C 读端口 ready（高=可读；acc 读改写时低）
@@ -88,11 +91,47 @@ module npu_wb #(
   localparam [15:0] L0C_END  = L0C_BASE + L0C_DEPTH * PE_N * 4;
 
   // ============ Wishbone 握手 ============
-  reg  stb_prev;
-  wire req = wb_cyc_i & wb_stb_i & ~stb_prev;
+  localparam CMD_DEPTH = 8;
+  localparam CMD_PTR_W = $clog2(CMD_DEPTH);
+  logic [CMD_PTR_W:0] cmd_head, cmd_tail;
+  wire cmd_empty = (cmd_head == cmd_tail);
+  wire cmd_full = (cmd_head[CMD_PTR_W-1:0] == cmd_tail[CMD_PTR_W-1:0]) &&
+                  (cmd_head[CMD_PTR_W] != cmd_tail[CMD_PTR_W]);
+
+  typedef struct packed {
+    logic group;
+    logic [3:0] last;
+    logic [2:0] op;
+    logic [L0A_AW-1:0] a_base;
+    logic [L0B_AW-1:0] b_base;
+    logic [L0C_AW-1:0] c_base;
+    logic [MM1_W-1:0] m_m1;
+  } cmd_t;
+  cmd_t cmd_fifo[CMD_DEPTH];
+  wire cmd_t cmd = cmd_fifo[cmd_head[CMD_PTR_W-1:0]];
+
+  logic group_mul;
+  logic [3:0] group_idx;
+  logic [L0C_AW-1:0] group_c_off;
+  wire cmd_group = (wb_adr_i[15:0] == 16'h0018) && (&wb_sel_i);
+  wire issue_ld = cmd.group ? !group_mul : cmd.op[0];
+  wire issue_tm = cmd.group ? group_mul : cmd.op[1];
+  wire cmd_issue = !rst_i && !cmd_empty && (!issue_ld || ldtile_ready) && (!issue_tm || tmul_ready);
+  wire cmd_pop = cmd_issue && (!cmd.group || (group_mul && (group_idx == cmd.last)));
+  wire cmd_write = wb_we_i && (cmd_group ||
+                   ((wb_adr_i[15:0] == 16'h0000) && wb_sel_i[0] && (|wb_dat_i[1:0])));
+
+  wire core_active = core_busy || !cmd_empty;
+  wire dma_cmd = (wb_adr_i[15:0] == 16'h003c);
+  wire wait_core = wb_we_i && ((cmd_group && wb_dat_i[30]) ||
+                   (dma_cmd && wb_sel_i[0] && (&wb_dat_i[1:0])));
+
+  reg req_pending;
+  wire req = !rst_i && wb_cyc_i && wb_stb_i && !req_pending &&
+             !(wait_core && core_active) && (!cmd_write || !cmd_full || cmd_pop);
   always_ff @(posedge clk_i) begin
-    if (rst_i) stb_prev <= 1'b0;
-    else       stb_prev <= wb_stb_i;
+    if (rst_i || !wb_cyc_i || !wb_stb_i || wb_ack_o) req_pending <= 1'b0;
+    else if (req) req_pending <= 1'b1;
   end
 
   // 指令参数寄存器
@@ -130,14 +169,49 @@ module npu_wb #(
     end
   end
 
-  // ============ 指令译码 ============
-  assign ldtile_valid = req & wb_we_i & (wb_adr_i[15:0] == 16'h0000) & wb_dat_i[0];
-  assign tmul_valid    = req & wb_we_i & (wb_adr_i[15:0] == 16'h0000) & wb_dat_i[1];
-  assign tmul_acc      = req & wb_we_i & (wb_adr_i[15:0] == 16'h0000) & wb_dat_i[2];
-  assign ldtile_base  = b_base;
-  assign tmul_a_base   = a_base;
-  assign tmul_m_m1     = m_m1;
-  assign tmul_c_base   = c_base;
+  // CMD 写入时保存参数, 队头按指令类型等待对应的 ready
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      cmd_head <= '0;
+      cmd_tail <= '0;
+    end else begin
+      if (cmd_pop) cmd_head <= cmd_head + 1'b1;
+      if (req && cmd_write) begin
+        if (cmd_group) begin
+          cmd_fifo[cmd_tail[CMD_PTR_W-1:0]] <= {
+              1'b1, wb_dat_i[28:25], wb_dat_i[31], 2'b11,
+              L0A_AW'(wb_dat_i[6:0]), L0B_AW'(wb_dat_i[14:8]), L0C_AW'(wb_dat_i[24:16]), m_m1
+          };
+        end else begin
+          cmd_fifo[cmd_tail[CMD_PTR_W-1:0]] <= {1'b0, 4'b0, wb_dat_i[2:0], a_base, b_base, c_base, m_m1};
+        end
+        cmd_tail <= cmd_tail + 1'b1;
+      end
+    end
+  end
+
+  // 每个列块先 LDTILE 再 TMUL, 最后一条 TMUL 发出后队头出队.
+  always_ff @(posedge clk_i) begin
+    if (rst_i || cmd_pop) begin
+      group_mul <= 1'b0;
+      group_idx <= '0;
+      group_c_off <= '0;
+    end else if (cmd_issue) begin
+      group_mul <= !group_mul;
+      if (group_mul) begin
+        group_idx <= group_idx + 1'b1;
+        group_c_off <= group_c_off + L0C_AW'(cmd.m_m1) + 1'b1;
+      end
+    end
+  end
+
+  assign ldtile_valid = cmd_issue && issue_ld;
+  assign tmul_valid   = cmd_issue && issue_tm;
+  assign tmul_acc     = cmd.op[2];
+  assign ldtile_base  = cmd.b_base + L0B_AW'(group_idx * PE_N);
+  assign tmul_a_base  = cmd.a_base;
+  assign tmul_m_m1    = cmd.m_m1;
+  assign tmul_c_base  = cmd.c_base + group_c_off;
 
   // L0 地址译码
   wire [15:0] l0a_off = wb_adr_i[15:0] - L0A_BASE;
@@ -149,7 +223,7 @@ module npu_wb #(
 
     // DMA 寄存器译码
     wire dma_sel = (wb_adr_i[15:0] >= 16'h0020) & (wb_adr_i[15:0] <= 16'h0040);
-    assign dma_cfg_we = req & wb_we_i & dma_sel;
+    assign dma_cfg_we = req & wb_we_i & dma_sel & (!dma_cmd || wb_sel_i[0]);
     assign dma_cfg_addr = wb_adr_i[5:0] - 6'h20;
     assign dma_cfg_wdata = wb_dat_i;
     assign dma_cfg_rd = req & ~wb_we_i & dma_sel;
@@ -212,7 +286,7 @@ module npu_wb #(
   reg ack_reg;
   always_ff @(posedge clk_i) begin
     if (rst_i) ack_reg <= 1'b0;
-    else if (wb_we_i) ack_reg <= wb_cyc_i & wb_stb_i;   // 写事务寄存 1 拍
+    else if (wb_we_i) ack_reg <= req;                    // 队列满时等到有空位才应答
     else ack_reg <= rd_exec_reg;                         // 读事务（L0C 读含仲裁延迟）
   end
   assign wb_ack_o = ack_reg;
@@ -227,7 +301,7 @@ module npu_wb #(
   always_ff @(posedge clk_i) begin
         if (rd_exec_reg) begin
             if (wb_adr_i[15:0] == 16'h0004)
-                dat_reg <= {30'b0, status_done, core_busy};
+                dat_reg <= {30'b0, status_done, core_active};
             else if (dma_sel)
                 dat_reg <= dma_cfg_rdata; // DMA STATUS (busy/done/err)
             else

@@ -46,6 +46,8 @@ module npu_core #(
     input  wire [L0C_AW-1:0]      tmul_c_base,    // C 子块基址
     input  wire                   tmul_acc,       // 累加标志
 
+    output wire                   ldtile_ready,   // 可以发射 LDTILE
+    output wire                   tmul_ready,     // 可以发射 TMUL
     output wire                   cmd_ready,      // 可以处理新的 LDTILE/TMUL 指令
     output wire                   busy,           // 正在执行指令
     output wire                   done,           // 上条指令已执行完成
@@ -262,8 +264,17 @@ module npu_core #(
   end
   assign done = ldtile_done_reg | tmul_done_reg;
 
-  // 目前的实现下，LDTILE 和 TMUL 指令是串行的（cmd_ready 需两个状态机都空闲）
-  // 未来可改造为允许并行执行
+  // 末个 A 到达右下角后才能换权重, 提前取 B 需要两拍才会改写 PE
+  localparam LD_RELEASE = (2 * PE_N >= 4) ? 2 * PE_N - 4 : 0;
+  reg tmul_draining;
+  always_ff @(posedge clk) begin
+    if (rst || tmul_state != TS_MUL) tmul_draining <= 1'b0;
+    else if (t_cnt >= TCNT_W'(m_m1) + TCNT_W'(LD_RELEASE)) tmul_draining <= 1'b1;
+  end
+  assign ldtile_ready = (ldtile_state == LS_IDLE) && ((tmul_state == TS_IDLE) || tmul_draining);
+  // TMUL 先预取 A, 第一拍乘加落在最后一次权重移入后
+  assign tmul_ready = (tmul_state == TS_IDLE) && ((ldtile_state == LS_IDLE) ||
+                      (r_cnt >= LDTILE_LAST - 1'b1));
   assign cmd_ready = (ldtile_state == LS_IDLE) && (tmul_state == TS_IDLE);
   assign busy = (ldtile_state == LS_LOAD) || (tmul_state != TS_IDLE);
 
