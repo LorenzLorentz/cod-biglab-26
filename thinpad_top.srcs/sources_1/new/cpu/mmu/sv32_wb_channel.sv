@@ -3,6 +3,7 @@ module sv32_wb_channel #(
 ) (
     input logic clk_i,
     input logic rst_i,
+    input logic tlb_flush_i,
     input logic [31:0] satp_i,
     input logic [1:0] priv_i, // 本次取指或访存的有效特权级
     input logic sum_i,
@@ -73,6 +74,7 @@ module sv32_wb_channel #(
     logic privilege_ok;
     logic access_ok;
     logic misaligned_superpage;
+    logic leaf_ok;
 
     always_comb begin
         // SUM 允许 S 态读写用户页, 从用户页取指仍会触发缺页异常
@@ -80,6 +82,34 @@ module sv32_wb_channel #(
         // MXR 允许从可执行页读取数据
         access_ok = INSTRUCTION ? pte_x : (we_q ? pte_w : (pte_r || (mxr_q && pte_x)));
         misaligned_superpage = root_level_q && (pte_q[19:10] != 10'b0);
+    end
+    assign leaf_ok = pte_v && !(pte_w && !pte_r) && leaf
+        && privilege_ok && access_ok && !misaligned_superpage;
+
+    logic tlb_hit;
+    logic [31:0] tlb_pte;
+    logic tlb_superpage;
+    logic refill_walk;
+
+    sv32_tlb u_tlb (
+        .clk_i(clk_i),
+        .rst_i(rst_i),
+        .flush_i(tlb_flush_i),
+        .vpn_i(vaddr_i[31:12]),
+        .hit_o(tlb_hit),
+        .pte_o(tlb_pte),
+        .superpage_o(tlb_superpage),
+        .fill_i(state == CHECK_PTE && refill_walk && leaf_ok),
+        .fill_vpn_i(vaddr_q[31:12]),
+        .fill_pte_i(pte_q),
+        .fill_superpage_i(root_level_q)
+    );
+
+    // 只回填本次未命中的遍历. 中途失效后, 即使旧请求稍后完成也不能回填
+    always_ff @(posedge clk_i) begin
+        if (rst_i) refill_walk <= 1'b0;
+        else if (state == IDLE && req_i) refill_walk <= !tlb_hit;
+        else if (tlb_flush_i) refill_walk <= 1'b0;
     end
 
     // 总线信号
@@ -111,9 +141,16 @@ module sv32_wb_channel #(
                     mxr_q <= mxr_i;
                     rdata_o <= '0;
                     if (satp_i[31] && priv_i != 2'b11) begin
-                        root_level_q <= 1'b1;
-                        paddr_q <= {satp_i[21:0], vaddr_i[31:22], 2'b00};
-                        state <= READ_PTE;
+                        if (tlb_hit) begin
+                            // 命中后仍按本次请求的特权级和访问类型检查叶子项
+                            root_level_q <= tlb_superpage;
+                            pte_q <= tlb_pte;
+                            state <= CHECK_PTE;
+                        end else begin
+                            root_level_q <= 1'b1;
+                            paddr_q <= {satp_i[21:0], vaddr_i[31:22], 2'b00};
+                            state <= READ_PTE;
+                        end
                     end else begin
                         paddr_q <= {2'b00, vaddr_i};
                         state <= ACCESS;
@@ -135,7 +172,7 @@ module sv32_wb_channel #(
                     if (!pte_v || (pte_w && !pte_r)) begin
                         state <= PAGE_FAULT;
                     end else if (leaf) begin
-                        if (!privilege_ok || !access_ok || misaligned_superpage) begin
+                        if (!leaf_ok) begin
                             state <= PAGE_FAULT;
                         end else begin
                             paddr_q <= root_level_q
