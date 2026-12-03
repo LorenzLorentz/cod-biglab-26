@@ -1,6 +1,7 @@
 module wb_master (
     input logic clk_i,
     input logic rst_i,
+    input logic sfence_vma_i,
 
     // satp 和特权级
     input logic [31:0] satp_i,
@@ -45,6 +46,14 @@ module wb_master (
     logic cpu_step;
     assign cpu_step = inst_ready_o && mem_ready_o;
 
+    logic [31:0] satp_q;
+    logic tlb_flush;
+    always_ff @(posedge clk_i) begin
+        if (rst_i) satp_q <= '0;
+        else satp_q <= satp_i;
+    end
+    assign tlb_flush = sfence_vma_i || (satp_i != satp_q);
+
     // 指令
     logic inst_bus_req;
     logic inst_bus_ack;
@@ -65,6 +74,7 @@ module wb_master (
     sv32_wb_channel #(.INSTRUCTION(1'b1)) u_inst_channel (
         .clk_i(clk_i),
         .rst_i(rst_i),
+        .tlb_flush_i(tlb_flush),
         .satp_i(satp_i),
         .priv_i(inst_priv_i),
         .sum_i(sum_i),
@@ -93,6 +103,7 @@ module wb_master (
     sv32_wb_channel u_mem_channel (
         .clk_i(clk_i),
         .rst_i(rst_i),
+        .tlb_flush_i(tlb_flush),
         .satp_i(satp_i),
         .priv_i(mem_priv_i),
         .sum_i(sum_i),
