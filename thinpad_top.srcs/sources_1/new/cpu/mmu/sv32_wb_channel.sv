@@ -9,6 +9,14 @@ module sv32_wb_channel #(
     input logic sum_i,
     input logic mxr_i,
 
+    input logic [31:0] probe_vaddr_i,
+    input logic [1:0] probe_priv_i,
+    input logic probe_we_i,
+    input logic context_valid_i,
+    output logic probe_valid_o,
+    output logic [31:0] probe_paddr_o,
+    output logic [31:0] result_paddr_o,
+
     input logic req_i,
     input logic [31:0] vaddr_i,
     input logic we_i,
@@ -71,20 +79,36 @@ module sv32_wb_channel #(
     end
 
     // 权限检查
-    logic privilege_ok;
-    logic access_ok;
-    logic misaligned_superpage;
-    logic leaf_ok;
+    function automatic logic permitted(input logic [31:0] entry, input logic user_mode,
+        input logic write_access, input logic sum, input logic mxr);
+        logic privilege_ok;
+        logic access_ok;
+        privilege_ok = user_mode ? entry[4] : (!entry[4] || (sum && !INSTRUCTION));
+        access_ok = INSTRUCTION ? entry[3] : (write_access ? entry[2] : (entry[1] || (mxr && entry[3])));
+        return privilege_ok && access_ok;
+    endfunction
 
-    always_comb begin
-        // SUM 允许 S 态读写用户页, 从用户页取指仍会触发缺页异常
-        privilege_ok = user_q ? pte_u : (!pte_u || (sum_q && !INSTRUCTION));
-        // MXR 允许从可执行页读取数据
-        access_ok = INSTRUCTION ? pte_x : (we_q ? pte_w : (pte_r || (mxr_q && pte_x)));
-        misaligned_superpage = root_level_q && (pte_q[19:10] != 10'b0);
-    end
+    function automatic logic [33:0] physical_addr(input logic [31:0] entry,
+        input logic large_page, input logic [31:0] va);
+        return large_page ? {entry[31:20], va[21:0]} : {entry[31:10], va[11:0]};
+    endfunction
+
+    logic leaf_ok;
     assign leaf_ok = pte_v && !(pte_w && !pte_r) && leaf
-        && privilege_ok && access_ok && !misaligned_superpage;
+        && permitted(pte_q, user_q, we_q, sum_q, mxr_q)
+        && (!root_level_q || pte_q[19:10] == 0);
+
+    logic probe_hit;
+    logic [31:0] probe_pte;
+    logic probe_superpage;
+    logic probe_translated;
+    assign probe_translated = satp_i[31] && probe_priv_i != 2'b11;
+    assign probe_valid_o = !probe_translated || (context_valid_i && probe_hit
+        && permitted(probe_pte, probe_priv_i == 2'b00, probe_we_i, sum_i, mxr_i));
+    assign probe_paddr_o = probe_translated
+        ? 32'(physical_addr(probe_pte, probe_superpage, probe_vaddr_i)) : probe_vaddr_i;
+    // 返回地址跟随已锁存的总线事务, 不受下一次 CPU 查询影响.
+    assign result_paddr_o = paddr_q[31:0];
 
     logic tlb_hit;
     logic [31:0] tlb_pte;
@@ -99,6 +123,10 @@ module sv32_wb_channel #(
         .hit_o(tlb_hit),
         .pte_o(tlb_pte),
         .superpage_o(tlb_superpage),
+        .probe_vpn_i(probe_vaddr_i[31:12]),
+        .probe_hit_o(probe_hit),
+        .probe_pte_o(probe_pte),
+        .probe_superpage_o(probe_superpage),
         .fill_i(state == CHECK_PTE && refill_walk && leaf_ok),
         .fill_vpn_i(vaddr_q[31:12]),
         .fill_pte_i(pte_q),
@@ -175,9 +203,7 @@ module sv32_wb_channel #(
                         if (!leaf_ok) begin
                             state <= PAGE_FAULT;
                         end else begin
-                            paddr_q <= root_level_q
-                                ? {pte_q[31:20], vaddr_q[21:0]}
-                                : {pte_q[31:10], vaddr_q[11:0]};
+                            paddr_q <= physical_addr(pte_q, root_level_q, vaddr_q);
                             state <= ACCESS;
                         end
                     end else if (!root_level_q || pte_u) begin
