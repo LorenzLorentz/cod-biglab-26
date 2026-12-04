@@ -134,6 +134,7 @@ module thinpad_top (
     logic cpu_sfence_vma_flush;
     logic cpu_sb_empty;
     logic cpu_icache_busy;
+    logic cpu_step;
 
     logic timer_irq;
 
@@ -164,10 +165,14 @@ module thinpad_top (
         .sfence_vma_flush(cpu_sfence_vma_flush),
         .timer_irq(timer_irq),
         .sb_empty(cpu_sb_empty),
+        .cpu_step_o(cpu_step),
         .icache_idle(!cpu_icache_busy)
     );
 
     // I-Cache
+    logic inst_probe_valid;
+    logic [31:0] inst_probe_paddr;
+    logic [31:0] inst_result_paddr;
     logic wb_inst_req;
     logic [31:0] wb_inst_addr;
     logic [31:0] wb_inst_rdata;
@@ -180,6 +185,12 @@ module thinpad_top (
         .clk(sys_clk),
         .rst(sys_rst),
         .satp_i(cpu_satp),
+        .probe_valid_i(inst_probe_valid),
+        .probe_paddr_i(inst_probe_paddr),
+        .result_paddr_i(inst_result_paddr),
+        .cpu_step_i(cpu_step),
+        .dma_write_i(npu_dma_snp_valid),
+        .dma_addr_i(npu_dma_snp_addr),
         .flush_i(cpu_fence_i_flush),
         .req_i(cpu_inst_req),
         .addr_i(cpu_inst_addr),
@@ -213,7 +224,6 @@ module thinpad_top (
     logic wb_mem_page_fault;
     logic wb_mem_access_fault;
     logic wb_mem_idle;
-    logic cpu_step;
     logic dc_snoop_valid;
     logic [31:0] dc_snoop_addr;
     logic [31:0] ic_merge_addr;
@@ -222,8 +232,6 @@ module thinpad_top (
     logic npu_dma_snp_valid;
     logic [31:0] npu_dma_snp_addr;
     logic [31:0] npu_dma_snp_data;
-
-    assign cpu_step = cpu_inst_ready && cpu_mem_ready;
 
     dcache u_dcache (
         .clk(sys_clk),
@@ -304,6 +312,10 @@ module thinpad_top (
         .mem_priv_i(cpu_mem_priv),
         .sum_i(cpu_mstatus_sum),
         .mxr_i(cpu_mstatus_mxr),
+        .inst_probe_vaddr_i(cpu_inst_addr),
+        .inst_probe_valid_o(inst_probe_valid),
+        .inst_probe_paddr_o(inst_probe_paddr),
+        .inst_result_paddr_o(inst_result_paddr),
         .inst_req_i(wb_inst_req),
         .inst_addr_i(wb_inst_addr),
         .inst_rdata_o(wb_inst_rdata),
