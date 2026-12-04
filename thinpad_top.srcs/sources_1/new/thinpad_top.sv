@@ -131,6 +131,7 @@ module thinpad_top (
     logic cpu_mstatus_sum;
     logic cpu_mstatus_mxr;
     logic cpu_fence_i_flush;
+    logic cpu_sfence_vma_flush;
     logic cpu_sb_empty;
     logic cpu_icache_busy;
 
@@ -161,6 +162,7 @@ module thinpad_top (
         .mstatus_sum(cpu_mstatus_sum),
         .mstatus_mxr(cpu_mstatus_mxr),
         .fence_i_flush(cpu_fence_i_flush),
+        .sfence_vma_flush(cpu_sfence_vma_flush),
         .timer_irq(timer_irq),
         .external_irq(uart_rx_irq),
         .sb_empty(cpu_sb_empty),
@@ -298,6 +300,7 @@ module thinpad_top (
     wb_master u_wb_master (
         .clk_i(sys_clk),
         .rst_i(sys_rst),
+        .sfence_vma_i(cpu_sfence_vma_flush),
         .satp_i(cpu_satp),
         .inst_priv_i(cpu_inst_priv),
         .mem_priv_i(cpu_mem_priv),

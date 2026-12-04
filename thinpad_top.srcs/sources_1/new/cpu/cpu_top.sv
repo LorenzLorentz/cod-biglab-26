@@ -27,6 +27,7 @@ module cpu_top (
     output logic mstatus_sum,
     output logic mstatus_mxr,
     output logic fence_i_flush,
+    output logic sfence_vma_flush,
     input logic timer_irq,
     input logic external_irq,
     input logic sb_empty,
@@ -178,10 +179,12 @@ module cpu_top (
     logic global_stall;
     logic fence_i_pending;
     logic fence_pending;
+    logic sfence_taken;
 
     assign global_stall = (inst_req && !inst_ready) || (mem_req && !mem_ready)
         // fence.i 等 store buffer 排空, 并且 I-cache 没有在途取指
         || (fence_i_pending && !(sb_empty && icache_idle))
+        || (sfence_taken && !sb_empty)
         || (fence_pending && !sb_empty); // fence 等 store buffer 排空
 
     // flush
@@ -561,7 +564,6 @@ module cpu_top (
     logic trap_taken;
     logic [31:0] trap_target;
     logic mret_taken;
-    logic sfence_taken;
     logic fence_i_taken;
     logic [31:0] mret_target;
 
@@ -635,6 +637,7 @@ module cpu_top (
     assign trap_taken = mem_exc_valid;
     assign mret_taken = ex_mem.is_mret && !mem_exc_valid;
     assign sfence_taken = ex_mem.is_sfence_vma && !mem_exc_valid;
+    assign sfence_vma_flush = sfence_taken && !global_stall;
     assign csr_taken = (ex_mem.csr_op != 2'b00) && !mem_exc_valid;
 
     // fence.i: 当 store buffer 排空, 且 I-cache 没有在途取指, 清 I-cache
