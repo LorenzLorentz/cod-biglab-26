@@ -30,6 +30,7 @@ module cpu_top (
     output logic sfence_vma_flush,
     input logic timer_irq,
     input logic sb_empty,
+    output logic cpu_step_o,
     input logic icache_idle
 );
     // 流水线寄存器
@@ -180,6 +181,7 @@ module cpu_top (
     logic fence_pending;
     logic sfence_taken;
 
+    assign cpu_step_o = !global_stall;
     assign global_stall = (inst_req && !inst_ready) || (mem_req && !mem_ready)
         // fence.i 等 store buffer 排空, 并且 I-cache 没有在途取指
         || (fence_i_pending && !(sb_empty && icache_idle))
