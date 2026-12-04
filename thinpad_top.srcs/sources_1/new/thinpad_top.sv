@@ -214,8 +214,12 @@ module thinpad_top (
     );
 
     // D-Cache
+    logic mem_probe_valid;
+    logic [31:0] mem_probe_paddr;
+    logic [31:0] mem_result_paddr;
     logic wb_mem_req;
     logic wb_mem_we;
+    logic wb_mem_physical;
     logic [3:0] wb_mem_sel;
     logic [31:0] wb_mem_addr;
     logic [31:0] wb_mem_wdata;
@@ -237,6 +241,9 @@ module thinpad_top (
         .clk(sys_clk),
         .rst(sys_rst),
         .satp_i(cpu_satp),
+        .probe_valid_i(mem_probe_valid),
+        .probe_paddr_i(mem_probe_paddr),
+        .result_paddr_i(mem_result_paddr),
         .cpu_step_i(cpu_step),
         .req_i(cpu_mem_req),
         .we_i(cpu_mem_we),
@@ -249,6 +256,7 @@ module thinpad_top (
         .access_fault_o(cpu_mem_access_fault),
         .wb_req_o(wb_mem_req),
         .wb_we_o(wb_mem_we),
+        .wb_physical_o(wb_mem_physical),
         .wb_sel_o(wb_mem_sel),
         .wb_addr_o(wb_mem_addr),
         .wb_wdata_o(wb_mem_wdata),
@@ -309,7 +317,9 @@ module thinpad_top (
         .sfence_vma_i(cpu_sfence_vma_flush),
         .satp_i(cpu_satp),
         .inst_priv_i(cpu_inst_priv),
-        .mem_priv_i(cpu_mem_priv),
+        .mem_priv_i(wb_mem_physical ? 2'b11 : cpu_mem_priv),
+        .mem_probe_priv_i(cpu_mem_priv),
+        .mem_probe_we_i(cpu_mem_we),
         .sum_i(cpu_mstatus_sum),
         .mxr_i(cpu_mstatus_mxr),
         .inst_probe_vaddr_i(cpu_inst_addr),
@@ -323,6 +333,10 @@ module thinpad_top (
         .inst_page_fault_o(wb_inst_page_fault),
         .inst_access_fault_o(wb_inst_access_fault),
         .inst_idle_o(wb_inst_idle),
+        .mem_probe_vaddr_i(cpu_mem_addr),
+        .mem_probe_valid_o(mem_probe_valid),
+        .mem_probe_paddr_o(mem_probe_paddr),
+        .mem_result_paddr_o(mem_result_paddr),
         .mem_req_i(wb_mem_req),
         .mem_we_i(wb_mem_we),
         .mem_sel_i(wb_mem_sel),

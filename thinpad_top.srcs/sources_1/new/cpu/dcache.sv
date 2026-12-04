@@ -7,6 +7,9 @@ module dcache #(
 
     input logic cpu_step_i,
     input logic [31:0] satp_i,
+    input logic probe_valid_i,
+    input logic [31:0] probe_paddr_i,
+    input logic [31:0] result_paddr_i,
 
     // CPU 侧
     input logic req_i,
@@ -22,6 +25,7 @@ module dcache #(
     // 总线侧
     output logic wb_req_o,
     output logic wb_we_o,
+    output logic wb_physical_o,
     output logic [3:0] wb_sel_o,
     output logic [31:0] wb_addr_o,
     output logic [31:0] wb_wdata_o,
@@ -53,6 +57,7 @@ module dcache #(
     logic fill_valid;
     // store buffer <-> bus
     logic sb_empty;
+    logic sb_enque;
     logic sb_drain_done;
 
     // 1. Cache 部分
@@ -75,17 +80,21 @@ module dcache #(
     logic cacheable;
     logic hit;
     logic hit_load;
+    logic accept_lookup;
+    logic sync_store;
+    logic [31:0] line_addr;
+    assign line_addr = bypass ? probe_paddr_i : addr_i;
     // 只有 RAM 可以缓存: 0x8000_0000 - 0x807f_ffff
-    assign cacheable = !bypass && (addr_i[31:23] == 9'h100);
+    assign cacheable = (!bypass || probe_valid_i) && (line_addr[31:23] == 9'h100);
     always_comb begin
-        line_idx = addr_i[INDEX_BITS+1:2];
-        line_tag = addr_i[31:INDEX_BITS+2];
+        line_idx = line_addr[INDEX_BITS+1:2];
+        line_tag = line_addr[31:INDEX_BITS+2];
 
         hit = valid[line_idx]
             && (tag_arr[line_idx] == line_tag)
             && cacheable;
 
-        hit_load = hit && !we_i;
+        hit_load = hit && !we_i && accept_lookup;
     end
 
     // 总线返回结果解析
@@ -128,9 +137,15 @@ module dcache #(
                     data_arr[fill_idx] <= fill_data;
                 end
 
-                if (snp_valid_i && !bypass && (snp_addr_i[31:23] == 9'h100)
-                    && valid[snp_idx] && (tag_arr[snp_idx] == snp_tag)) begin
-                    data_arr[snp_idx] <= snp_data_i;
+                if (sync_store && tag_arr[fill_idx] == fill_tag)
+                    valid[fill_idx] <= 1'b0;
+
+                if (snp_valid_i && valid[snp_idx] && tag_arr[snp_idx] == snp_tag
+                    && !(fill_valid && fill_idx == snp_idx)) begin
+                    if (sb_empty && !(sb_enque && line_addr[31:2] == snp_addr_i[31:2]))
+                        data_arr[snp_idx] <= snp_data_i;
+                    else
+                        valid[snp_idx] <= 1'b0;
                 end
             end
         end
@@ -151,18 +166,17 @@ module dcache #(
 
     // enque/deque
     // 内部状态
-    logic sb_enque;
     logic sb_deque;
     logic sb_store_space;
     logic sb_store_ready;
 
     assign sb_store_space = ((sb_count < SB_DEPTH) || sb_drain_done);
-    assign sb_store_ready = req_i && we_i && cacheable && sb_store_space;
+    assign sb_store_ready = req_i && we_i && cacheable && accept_lookup && sb_store_space;
     assign sb_deque = sb_drain_done;
     assign sb_enque = sb_store_ready && cpu_step_i; // cpu 步进才入队
 
-    assign snoop_valid_o = sb_enque;
-    assign snoop_addr_o = addr_i;
+    assign snoop_valid_o = sb_enque || sync_store;
+    assign snoop_addr_o = sync_store ? result_paddr_i : line_addr;
 
     // 将要写入内存的数据
     logic [31:0] sb_oldest_addr;
@@ -200,7 +214,7 @@ module dcache #(
             end
 
             if (sb_enque) begin
-                sb_addr[sb_tail] <= addr_i;
+                sb_addr[sb_tail] <= line_addr;
                 sb_wdata[sb_tail] <= wdata_i;
                 sb_sel[sb_tail] <= sel_i;
                 sb_tail <= sb_tail + 1'b1;
@@ -244,6 +258,7 @@ module dcache #(
         BUS_OP_DRAIN
     } bus_op_t;
     bus_op_t bus_op;
+    assign accept_lookup = bus_state == BUS_IDLE || (bus_state == BUS_OP && bus_op == BUS_OP_DRAIN);
 
     // 当前操作锁存
     logic [31:0] bus_addr_q;
@@ -253,6 +268,7 @@ module dcache #(
 
     // 开始
     logic bus_start;
+    logic bus_finish;
     bus_op_t bus_start_op;
     logic [31:0] bus_start_addr;
     logic [31:0] bus_start_wdata;
@@ -333,7 +349,6 @@ module dcache #(
     end
 
     // 完成操作
-    logic bus_finish;
     logic fill_finish;
     logic sync_finish;
     always_comb begin
@@ -345,10 +360,16 @@ module dcache #(
 
     // FILL返回
     always_comb begin
-        fill_addr = bus_addr_q;
-        fill_data = merge_word(bus_addr_q, wb_rdata_i);
-        fill_valid = fill_finish && !wb_page_fault_i && !wb_access_fault_i;
+        fill_addr = result_paddr_i;
+        fill_data = merge_word(fill_addr, snp_valid_i && snp_addr_i[31:2] == fill_addr[31:2]
+            ? snp_data_i : wb_rdata_i);
+        fill_valid = (fill_finish || sync_finish) && !bus_we_q && fill_addr[31:23] == 9'h100
+            && !wb_page_fault_i && !wb_access_fault_i;
     end
+
+    assign sync_store = sync_finish && bus_we_q && result_paddr_i[31:23] == 9'h100
+        && !wb_page_fault_i && !wb_access_fault_i;
+    assign wb_physical_o = (bus_state == BUS_OP ? bus_op : bus_start_op) == BUS_OP_DRAIN;
 
     // 总线输出
     always_comb begin
@@ -372,7 +393,7 @@ module dcache #(
     logic bus_resp;
     logic [31:0] bus_resp_rdata_now;
     assign bus_resp = fill_finish || sync_finish;
-    assign bus_resp_rdata_now = (bus_op == BUS_OP_FILL) ? fill_data : wb_rdata_i;
+    assign bus_resp_rdata_now = fill_valid ? fill_data : wb_rdata_i;
 
     // 返回数据锁存
     logic [31:0] bus_resp_rdata_q;
