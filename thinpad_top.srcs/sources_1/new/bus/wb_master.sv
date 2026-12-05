@@ -134,6 +134,7 @@ module wb_master (
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),
         .SELECT_WIDTH(4),
+        .ARB_IDLE_BYPASS(1),
         .ARB_TYPE_ROUND_ROBIN(1), // 轮询
         .ARB_LSB_HIGH_PRIORITY(1)
     ) u_wb_arbiter_2 (
