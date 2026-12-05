@@ -87,16 +87,13 @@ npu_counts_t npu_matmul_v3(const int8_t* A, const int8_t* B, int32_t* C, int m, 
 // 参数化分块: 一次 TMUL 算 mt 行; jt 个 4 列 C 面板常驻 L0C;
 // kt 个 4 列 A 子块常驻 L0A. 要求 mt*jt <= 64、mt*kt <= 64.
 npu_counts_t npu_matmul_tiled(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k, int mt, int jt, int kt);
-// v4: DMA 搬 A/B、DMA 回写 C, L0 双 bank 预取(指令仍逐条等待队列)
+// v4: DMA 行内突发搬运, L0 双 bank 预取, 按列块提交指令组
+// DMA 缓冲区使用 BaseRAM/ExtRAM 连续物理地址, 软件映射其他地址时可直接调用 v3.
 npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k);
-// 算子库入口: 16x16x16 以下用 v1, 否则用 v3.
+// best 沿用 v4 的 DMA 地址约定. 分页时, 非恒等映射的缓冲区请用 v3.
 static inline npu_counts_t npu_matmul_best(const int8_t* A, const int8_t* B,
                                            int32_t* C, int m, int n, int k) {
-    int tiles = m * (n >> 2) * (k >> 2); // 4x4 子块个数
-    if (tiles >= 256) {
-        return npu_matmul_v3(A, B, C, m, n, k);
-    }
-    return npu_matmul_v1(A, B, C, m, n, k);
+    return npu_matmul_v4(A, B, C, m, n, k);
 }
 
 // 指令级接口
