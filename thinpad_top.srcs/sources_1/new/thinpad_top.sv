@@ -294,6 +294,8 @@ module thinpad_top (
     // NPU DMA 的 Wishbone master（第二个总线 master）
     logic npu_dma_cyc_o;
     logic npu_dma_stb_o;
+    logic [2:0] npu_dma_cti_o;
+    logic npu_dma_rd_next_o;
     logic npu_dma_ack_i;
     logic npu_dma_err_i;
     logic [31:0] npu_dma_adr_o;
@@ -305,6 +307,7 @@ module thinpad_top (
     // 两个 master 仲裁后的总线
     logic bus_cyc_o;
     logic bus_stb_o;
+    logic [2:0] bus_cti_o;
     logic bus_ack_i;
     logic bus_err_i;
     logic [31:0] bus_adr_o;
@@ -370,6 +373,7 @@ module thinpad_top (
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),
         .SELECT_WIDTH(4),
+        .ARB_IDLE_BYPASS(1),
         .ARB_TYPE_ROUND_ROBIN(1),
         .ARB_LSB_HIGH_PRIORITY(1)
     ) u_bus_arbiter (
@@ -383,6 +387,7 @@ module thinpad_top (
         .wbm0_we_i (wbm_we_o),
         .wbm0_sel_i(wbm_sel_o),
         .wbm0_stb_i(wbm_stb_o),
+        .wbm0_cti_i(3'b000),
         .wbm0_ack_o(wbm_ack_i),
         .wbm0_err_o(wbm_err_i),
         .wbm0_rty_o(),
@@ -395,6 +400,7 @@ module thinpad_top (
         .wbm1_we_i (npu_dma_we_o),
         .wbm1_sel_i(npu_dma_sel_o),
         .wbm1_stb_i(npu_dma_stb_o),
+        .wbm1_cti_i(npu_dma_cti_o),
         .wbm1_ack_o(npu_dma_ack_i),
         .wbm1_err_o(npu_dma_err_i),
         .wbm1_rty_o(),
@@ -407,6 +413,7 @@ module thinpad_top (
         .wbs_we_o (bus_we_o),
         .wbs_sel_o(bus_sel_o),
         .wbs_stb_o(bus_stb_o),
+        .wbs_cti_o(bus_cti_o),
         .wbs_ack_i(bus_ack_i),
         .wbs_err_i(bus_err_i),
         .wbs_rty_i(1'b0),
@@ -570,6 +577,8 @@ module thinpad_top (
         // Wishbone slave (to MUX)
         .wb_cyc_i(wbs0_cyc_o),
         .wb_stb_i(wbs0_stb_o),
+        .wb_cti_i(bus_cti_o),
+        .wb_rd_next_i(npu_dma_ack_i && npu_dma_rd_next_o),
         .wb_ack_o(wbs0_ack_i),
         .wb_adr_i(wbs0_adr_o),
         .wb_dat_i(wbs0_dat_o),
@@ -596,6 +605,8 @@ module thinpad_top (
         // Wishbone slave (to MUX)
         .wb_cyc_i(wbs1_cyc_o),
         .wb_stb_i(wbs1_stb_o),
+        .wb_cti_i(bus_cti_o),
+        .wb_rd_next_i(npu_dma_ack_i && npu_dma_rd_next_o),
         .wb_ack_o(wbs1_ack_i),
         .wb_adr_i(wbs1_adr_o),
         .wb_dat_i(wbs1_dat_o),
@@ -656,6 +667,8 @@ module thinpad_top (
         // NPU DMA 的 Wishbone master，接顶层仲裁器的 master 1
         .dma_cyc_o(npu_dma_cyc_o),
         .dma_stb_o(npu_dma_stb_o),
+        .dma_cti_o(npu_dma_cti_o),
+        .dma_rd_next_o(npu_dma_rd_next_o),
         .dma_we_o (npu_dma_we_o),
         .dma_adr_o(npu_dma_adr_o),
         .dma_dat_o(npu_dma_wdata_o),

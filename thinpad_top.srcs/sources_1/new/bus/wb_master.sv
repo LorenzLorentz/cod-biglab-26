@@ -158,6 +158,7 @@ module wb_master (
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),
         .SELECT_WIDTH(4),
+        .ARB_IDLE_BYPASS(1),
         .ARB_TYPE_ROUND_ROBIN(1), // 轮询
         .ARB_LSB_HIGH_PRIORITY(1)
     ) u_wb_arbiter_2 (
@@ -171,6 +172,7 @@ module wb_master (
         .wbm0_we_i(1'b0),
         .wbm0_sel_i(4'b1111),
         .wbm0_stb_i(inst_bus_req),
+        .wbm0_cti_i(3'b000),
         .wbm0_ack_o(inst_bus_ack),
         .wbm0_err_o(inst_bus_err),
         .wbm0_rty_o(),
@@ -183,6 +185,7 @@ module wb_master (
         .wbm1_we_i(mem_bus_we),
         .wbm1_sel_i(mem_bus_sel),
         .wbm1_stb_i(mem_bus_req),
+        .wbm1_cti_i(3'b000),
         .wbm1_ack_o(mem_bus_ack),
         .wbm1_err_o(mem_bus_err),
         .wbm1_rty_o(),
@@ -195,6 +198,7 @@ module wb_master (
         .wbs_we_o(wb_we_o),
         .wbs_sel_o(wb_sel_o),
         .wbs_stb_o(wb_stb_o),
+        .wbs_cti_o(),
         .wbs_ack_i(wb_ack_i),
         .wbs_err_i(wb_err_i),
         .wbs_rty_i(1'b0),
