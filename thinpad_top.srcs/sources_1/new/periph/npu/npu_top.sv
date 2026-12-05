@@ -46,6 +46,7 @@ module npu_top #(
   // npu_wb <-> npu_core 连线
   wire              ldtile_valid, tmul_valid, tmul_acc;
   wire              core_busy, core_done, core_cr_ready;
+  wire              ldtile_ready, tmul_ready;
   wire              aw_valid, bw_valid, cr_valid;
   wire [L0B_AW-1:0] ldtile_base;
   wire [L0A_AW-1:0] tmul_a_base;
@@ -103,6 +104,8 @@ module npu_top #(
       .tmul_c_base  (tmul_c_base),
       .tmul_acc     (tmul_acc),
       .core_busy   (core_busy),
+      .ldtile_ready(ldtile_ready),
+      .tmul_ready  (tmul_ready),
       .core_done   (core_done),
       .core_cr_ready   (core_cr_ready),
 
@@ -140,6 +143,8 @@ module npu_top #(
       .tmul_c_base  (tmul_c_base),
       .tmul_acc     (tmul_acc),
       .cmd_ready   (),
+      .ldtile_ready(ldtile_ready),
+      .tmul_ready  (tmul_ready),
       .busy        (core_busy),
       .done        (core_done),
       .cr_ready    (core_cr_ready),

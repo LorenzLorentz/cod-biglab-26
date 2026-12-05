@@ -8,11 +8,12 @@
 
 // 寄存器
 #define NPU_REG_CMD (NPU_BASE + 0x00) // [0] LDTILE; [1] TMUL; [2] acc
-#define NPU_REG_STATUS (NPU_BASE + 0x04) // [0] busy; [1] done(W1C)
+#define NPU_REG_STATUS (NPU_BASE + 0x04) // [0] 队列或 core 忙, [1] done(W1C)
 #define NPU_REG_A_BASE (NPU_BASE + 0x08) // TMUL 的 A 行块基址(L0A 字偏移)
 #define NPU_REG_B_BASE (NPU_BASE + 0x0C) // LDTILE/TMUL 的 B 子块基址(L0B 字偏移)
 #define NPU_REG_C_BASE (NPU_BASE + 0x10) // TMUL 的 C 行块基址(L0C 字偏移)
 #define NPU_REG_M_ROWS (NPU_BASE + 0x14) // TMUL 的 A/C 行数 M-1(默认 0..63 -> M=1..64)
+#define NPU_REG_CMD_GROUP (NPU_BASE + 0x18) // [6:0] A, [14:8] B, [24:16] C, [28:25] 列块数-1, [30] 等待前序指令, [31] acc
 
 // L0 暂存
 #define NPU_L0_BANK_WORDS 64 // A/B 每 bank 字数
@@ -27,6 +28,9 @@
 #define NPU_CMD_LDTILE (1u << 0)
 #define NPU_CMD_TMUL (1u << 1)
 #define NPU_CMD_ACC (1u << 2)
+
+#define NPU_GROUP_WAIT (1u << 30)
+#define NPU_GROUP_ACC (1u << 31)
 
 #define NPU_STATUS_BUSY (1u << 0)
 #define NPU_STATUS_DONE (1u << 1)
@@ -46,6 +50,9 @@
 #define NPU_REG_DMA_CFG (NPU_BASE + 0x38)
 #define NPU_REG_DMA_CMD (NPU_BASE + 0x3C)
 #define NPU_REG_DMA_STATUS (NPU_BASE + 0x40)
+
+#define NPU_DMA_START (1u << 0)
+#define NPU_DMA_WAIT_CORE (1u << 1)
 
 #define NPU_DMA_BUSY (1u << 0)
 #define NPU_DMA_DONE (1u << 1)
