@@ -341,182 +341,191 @@ npu_counts_t npu_matmul_v3(const int8_t* A, const int8_t* B, int32_t* C, int M, 
     return matmul_tiled_impl(A, B, C, M, N, K, 16, 4, 4);
 }
 
-//v4: DMA 搬运 + L0 双缓冲
-// 一次描述符搬一个 tile; A/B 搬进 bank^1, core 用 bank, C 用另一个 bank 回写.
-// 指令仍逐条 npu_wait()(指令队列由另一路优化负责), 所以当前主要收益来自
-// 去掉 MMIO 搬运, 以及搬运与 core 计算的重叠.
+// v4: DMA 搬运 + L0 双缓冲, 一条组指令计算相邻的多个 4 列子块.
 
 static inline void dma_cfg(uint32_t src, uint32_t dst, uint32_t cnt,
-                           uint32_t sstr, uint32_t dstr, uint32_t sd2,
-                           uint32_t cfg) {
+                           uint32_t sstr, uint32_t dstr, uint32_t cfg) {
     npu_write(NPU_REG_DMA_SRC, src);
     npu_write(NPU_REG_DMA_DST, dst);
     npu_write(NPU_REG_DMA_CNT, cnt);
     npu_write(NPU_REG_DMA_SSTR, sstr);
     npu_write(NPU_REG_DMA_DSTR, dstr);
-    npu_write(NPU_REG_DMA_SD2, sd2);
     npu_write(NPU_REG_DMA_CFG, cfg);
 }
 
 static inline void dma_start(void) {
-    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE); // 清 done
-    npu_write(NPU_REG_DMA_CMD, 1);
+    npu_write(NPU_REG_DMA_CMD, NPU_DMA_START);
 }
 
 static inline int dma_done(void) {
     return (npu_read(NPU_REG_DMA_STATUS) & NPU_DMA_DONE) != 0;
 }
 
+// 下一次 DMA 启动时自动清 done, 退出算子前清最后一次.
 static inline void dma_wait(void) {
     while (!dma_done()) {
     }
-    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
 }
 
-// A tile: rows x kk 个 4B, 源行距 stride; 目的 kk*mt + r
+// A 按行取连续的 kk 个字, 在 L0A 排成 kk*mt+r.
 static __attribute__((noinline)) void dma_load_a(const int8_t* a, int dst_word,
                                                   int rows, int kk, int stride, int mt) {
-    uint32_t cnt = (uint32_t)(rows - 1) | ((uint32_t)(kk - 1) << 12);
-    uint32_t sstr = (uint32_t)stride | (4u << 16);
-    uint32_t dstr = 4u | ((uint32_t)(mt * 4) << 16);
-    dma_cfg((uint32_t)(uintptr_t)a, (uint32_t)(dst_word * 4), cnt, sstr, dstr, 0,
+    uint32_t cnt = (uint32_t)(kk - 1) | ((uint32_t)(rows - 1) << 12);
+    uint32_t sstr = 4u | ((uint32_t)stride << 16);
+    uint32_t dstr = (uint32_t)(mt * 4) | (4u << 16);
+    dma_cfg((uint32_t)(uintptr_t)a, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
             NPU_DMA_CFG_TGT_A);
     dma_start();
 }
 
-// B group: jts x kts 个 4x4, 源行距 N; 目的 jj*16 + kk*4 + r
-static __attribute__((noinline)) void dma_load_b(const int8_t* b, int dst_word,
-                                                  int N, int kts, int jts) {
-    uint32_t cnt = 3u | ((uint32_t)(kts - 1) << 12) | ((uint32_t)(jts - 1) << 24);
-    uint32_t sstr = (uint32_t)N | ((uint32_t)(4 * N) << 16);
-    uint32_t dstr = 4u | (16u << 16);
-    uint32_t sd2 = 4u | (64u << 16);
-    dma_cfg((uint32_t)(uintptr_t)b, (uint32_t)(dst_word * 4), cnt, sstr, dstr, sd2,
+// B 按行取连续的 jts 个字, 每 4 行在 L0B 成一个 4x4 权重块.
+static __attribute__((noinline)) void dma_cfg_b(const int8_t* b, int dst_word,
+                                                 int stride, int kts, int jts, int jt) {
+    uint32_t cnt = (uint32_t)(jts - 1) | (3u << 12) | ((uint32_t)(kts - 1) << 24);
+    uint32_t sstr = 4u | ((uint32_t)stride << 16);
+    uint32_t dstr = 16u | (4u << 16);
+    if (kts > 1) {
+        uint32_t sd2 = (uint32_t)(4 * stride) | ((uint32_t)(16 * jt) << 16);
+        npu_write(NPU_REG_DMA_SD2, sd2);
+    }
+    dma_cfg((uint32_t)(uintptr_t)b, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
             NPU_DMA_CFG_TGT_B);
-    dma_start();
 }
 
-// C panel: rows x jts 个 4x4; L0C 每字 16B, 目的每行 N*4B、每 jj 16B
-static __attribute__((noinline)) void dma_store_c(int c_word, int32_t* c,
-                                                   int rows, int jts, int N, int mt) {
-    uint32_t cnt = (uint32_t)(rows - 1) | ((uint32_t)(jts - 1) << 12);
-    uint32_t sstr = 16u | ((uint32_t)(mt * 16) << 16);
-    uint32_t dstr = (uint32_t)(N * 4) | (16u << 16);
-    dma_cfg((uint32_t)(c_word * 16), (uint32_t)(uintptr_t)c, cnt, sstr, dstr, 0,
+// C 按行写回, 相邻的 jj 块占连续 16B.
+static inline void dma_cfg_c(int32_t* c, int rows, int jts, int N) {
+    uint32_t cnt = (uint32_t)(jts - 1) | ((uint32_t)(rows - 1) << 12);
+    uint32_t sstr = (uint32_t)(rows * 16) | (16u << 16);
+    uint32_t dstr = 16u | ((uint32_t)(N * 4) << 16);
+    dma_cfg(0, (uint32_t)(uintptr_t)c, cnt, sstr, dstr,
             NPU_DMA_CFG_DIR | NPU_DMA_CFG_TGT_C | NPU_DMA_CFG_ELEM16);
-    dma_start();
 }
 
-// v4 的 group 预取放到 noinline 函数里: 热循环只留 LDTILE/TMUL, 避免把 64 项 I-cache 冲掉(每 group 调一次).
-static __attribute__((noinline)) void v4_prefetch(const int8_t* A, const int8_t* B,
-                                                  int ai, int bj, int bk,
-                                                  int nmr, int njts, int noff,
-                                                  int K, int N, int mt) {
-    dma_load_a(A + ai * K + bk, noff, nmr, 1, K, mt);
-    const int8_t* bp = B + bk * N + bj;
-    for (int jj = 0; jj < njts; jj++) {
-        for (int r = 0; r < 4; r++) {
-            npu_write(NPU_L0B_DATA(noff + jj * 16 + r), load4(bp + jj * 4 + r * N));
-        }
-    }
+// 一项描述同一 A 行块和相邻的 B/C 列块, 行数取自 M_ROWS.
+static inline uint32_t group_cmd(int a, int b, int tiles, int acc) {
+    return (uint32_t)a | ((uint32_t)b << 8) |
+           ((uint32_t)(tiles - 1) << 25) | (acc ? NPU_GROUP_ACC : 0);
 }
 
-npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int M, int N, int K) {
-    const int mt = 64, jt = 4;
-    int ldtile = 0, tmul = 0, busy = 0;
-    int gidx = 0, cidx = 0;
-
-    __asm__ volatile("fence" ::: "memory");
-
-    {
-        int mr = M < mt ? M : mt;
-        int jts = N >> 2;
-        if (jts > jt) {
-            jts = jt;
+// 小面板直接填 L0, 计算期间配置 C 的回写.
+static inline npu_counts_t matmul_panel(const int8_t* A, const int8_t* B, int32_t* C,
+                                        int M, int N, int K) {
+    const int jt = N >> 2;
+    volatile uint32_t* a_port = (volatile uint32_t*)(uintptr_t)NPU_L0A_DATA(0);
+    volatile uint32_t* b_port = (volatile uint32_t*)(uintptr_t)NPU_L0B_DATA(0);
+    int aw = 0, bw = 0;
+    npu_write(NPU_REG_M_ROWS, (uint32_t)(M - 1));
+    for (int k = 0; k < K; k += 4) {
+        for (int r = 0; r < M; r++) {
+            *a_port++ = load4(A + r * K + k);
         }
-        dma_load_a(A, 0, mr, 1, K, mt);
-        dma_wait();
-        for (int jj = 0; jj < jts; jj++) {
-            for (int r = 0; r < 4; r++) {
-                npu_write(NPU_L0B_DATA(jj * 16 + r), load4(B + jj * 4 + r * N));
-            }
+        for (int j = 0; j < N; j += 4) {
+            const int8_t* b = B + k * N + j;
+            b_port[0] = load4(b);
+            b_port[1] = load4(b + N);
+            b_port[2] = load4(b + 2 * N);
+            b_port[3] = load4(b + 3 * N);
+            b_port += 4;
         }
+        npu_write(NPU_REG_CMD_GROUP, group_cmd(aw, bw, jt, k != 0));
+        aw += M;
+        bw += N;
     }
+    dma_cfg_c(C, M, jt, N);
+    npu_write(NPU_REG_DMA_CMD, NPU_DMA_START | NPU_DMA_WAIT_CORE);
+    dma_wait();
+    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
+    npu_clear_done();
+    int count = jt * (K >> 2);
+    npu_counts_t ret = {count, count, count * (M + 13)};
+    return ret;
+}
 
+// 固定 mt/kt, 让 RV32I 热循环中的步长乘法在编译时展开.
+static inline __attribute__((always_inline)) npu_counts_t matmul_dma(const int8_t* A, const int8_t* B, int32_t* C,
+                                                                     int M, int N, int K, int mt, int kt) {
+    const int jt = 8;
+    int count = 0, busy = 0;
     for (int i = 0; i < M; i += mt) {
-        int mr = M - i;
-        if (mr > mt) {
-            mr = mt;
-        }
-        for (int j = 0; j < N; j += 4 * jt) {
+        int mr = M - i < mt ? M - i : mt;
+        npu_write(NPU_REG_M_ROWS, (uint32_t)(mr - 1));
+        for (int j = 0; j < N; j += jt * 4) {
             int jts = (N - j) >> 2;
             if (jts > jt) {
                 jts = jt;
             }
-            int cw = (cidx & 1) * NPU_L0C_BANK_WORDS;
-
-            for (int k = 0; k < K; k += 4) {
-                int boff = (gidx & 1) * NPU_L0_BANK_WORDS;
-                int noff = ((gidx + 1) & 1) * NPU_L0_BANK_WORDS;
-
-                int ni = i, nj = j, nk = k + 4;
-                if (nk >= K) {
-                    nk = 0;
-                    nj += 4 * jt;
-                    if (nj >= N) {
-                        nj = 0;
-                        ni += mt;
-                    }
+            int bank = 0;
+            const int8_t* b = B;
+            for (int k = 0; k < K; k += kt * 4) {
+                int kts = (K - k) >> 2;
+                if (kts > kt) {
+                    kts = kt;
                 }
-                int has_next = ni < M;
-                int nmr = 0, njts = 0;
-                if (has_next) {
-                    nmr = M - ni;
-                    if (nmr > mt) {
-                        nmr = mt;
-                    }
-                    njts = (N - nj) >> 2;
-                    if (njts > jt) {
-                        njts = jt;
-                    }
+                // A 搬入空闲 bank 时先配置 B, 此时 core 仍可用另一个 bank.
+                dma_load_a(A + k, bank, mr, kts, K, mt);
+                dma_cfg_b(b + j, bank, N, kts, jts, jt);
+                dma_wait();
+                dma_start();
+                dma_wait();
+                uint32_t cmd = group_cmd(bank, bank, jts, k != 0) | NPU_GROUP_WAIT;
+                for (int kk = 0; kk < kts; kk++) {
+                    npu_write(NPU_REG_CMD_GROUP, cmd);
+                    cmd += (uint32_t)(jt * 4 << 8) + mt;
+                    cmd = (cmd & ~NPU_GROUP_WAIT) | NPU_GROUP_ACC;
                 }
-
-                npu_write(NPU_REG_A_BASE, (uint32_t)boff);
-                npu_write(NPU_REG_M_ROWS, (uint32_t)(mr - 1));
-                uint32_t tcmd = NPU_CMD_TMUL | ((k != 0) ? NPU_CMD_ACC : 0);
-
-                for (int jj = 0; jj < jts; jj++) {
-                    npu_write(NPU_REG_B_BASE, (uint32_t)(boff + jj * 16));
-                    npu_write(NPU_REG_CMD, NPU_CMD_LDTILE);
-                    npu_wait();
-                    ldtile++;
-
-                    npu_write(NPU_REG_C_BASE, (uint32_t)(cw + jj * mt));
-                    npu_write(NPU_REG_CMD, tcmd);
-                    tmul++;
-                    busy += 5 + 8 + mr;
-
-                    if (jj == 0 && has_next) {
-                        v4_prefetch(A, B, ni, nj, nk, nmr, njts, noff, K, N, mt);
-                    }
-                    npu_wait();
-                }
-
-                if (has_next) {
-                    dma_wait();
-                }
-                gidx++;
+                b += (4 * kts) * N;
+                bank = NPU_L0_BANK_WORDS - bank;
             }
-
-            dma_store_c(cw, C + i * N + j, mr, jts, N, mt);
+            dma_cfg_c(C + j, mr, jts, N);
+            npu_write(NPU_REG_DMA_CMD, NPU_DMA_START | NPU_DMA_WAIT_CORE);
             dma_wait();
-            cidx++;
+            int tiles = (K >> 2) * jts;
+            count += tiles;
+            busy += (mr + 13) * tiles;
         }
+        A += mr * K;
+        C += mr * N;
+    }
+    npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
+    npu_clear_done();
+    npu_counts_t ret = {count, count, busy};
+    return ret;
+}
+
+static inline int dma_in_sram(const void* p) {
+    return ((uintptr_t)p & 0xff800000u) == 0x80000000u;
+}
+
+npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        if (K == 0) {
+            for (int r = 0; r < M; r++) {
+                for (int j = 0; j < N; j++) {
+                    C[r * N + j] = 0;
+                }
+            }
+        }
+        return (npu_counts_t){0, 0, 0};
+    }
+    if (!dma_in_sram(A) || !dma_in_sram(B) || !dma_in_sram(C) || K > 65535 || N > 16383) {
+        return npu_matmul_v3(A, B, C, M, N, K); // DMA 访问物理 SRAM, 字节步长为 16 位
+    }
+    __asm__ volatile("fence" ::: "memory");
+    if (N == 4 && K == 4 && M <= NPU_M_TILE_MAX) {
+        return matmul_panel(A, B, C, M, 4, 4);
+    }
+    if (M <= 8 && N <= 8 && K <= 8) {
+        return matmul_panel(A, B, C, M, N, K);
     }
 
-    npu_clear_done();
-    npu_counts_t ret = {ldtile, tmul, busy};
-    return ret;
+    if (M > 32) {
+        return matmul_dma(A, B, C, M, N, K, 64, 1);
+    }
+    if (K <= 16) {
+        // 单个 k 分块直接用满两个 bank.
+        return matmul_dma(A, B, C, M, N, K, 32, 4);
+    }
+    return matmul_dma(A, B, C, M, N, K, 32, 2);
 }
 
 // 软件对照
