@@ -76,7 +76,7 @@ generate
     end
 endgenerate
 
-assign output_valid = stage_valid[LEVELS-1];
+assign output_valid = |stage_valid[LEVELS-1];
 assign output_encoded = stage_enc[LEVELS-1];
 assign output_unencoded = 1 << output_encoded;
 

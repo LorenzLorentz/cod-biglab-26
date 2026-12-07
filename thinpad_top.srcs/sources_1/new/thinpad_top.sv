@@ -368,8 +368,19 @@ module thinpad_top (
     assign npu_dma_snp_addr = npu_dma_adr_o;
     assign npu_dma_snp_data = npu_dma_wdata_o;
 
-    // CPU 与 NPU DMA 的总线仲裁
-    wb_arbiter_2 #(
+    // video DMA 的 Wishbone master
+    logic video_dma_cyc_o;
+    logic video_dma_stb_o;
+    logic [2:0] video_dma_cti_o;
+    logic video_dma_ack_i;
+    logic [31:0] video_dma_adr_o;
+    logic [31:0] video_dma_wdata_o;
+    logic [31:0] video_dma_rdata_i;
+    logic [3:0] video_dma_sel_o;
+    logic video_dma_we_o;
+
+    // CPU, NPU DMA 与 video DMA 的总线仲裁
+    wb_arbiter_3 #(
         .DATA_WIDTH(32),
         .ADDR_WIDTH(32),
         .SELECT_WIDTH(4),
@@ -406,7 +417,20 @@ module thinpad_top (
         .wbm1_rty_o(),
         .wbm1_cyc_i(npu_dma_cyc_o),
 
-        // 仲裁后的总线，接 wb_mux_5
+        // master 2: video DMA
+        .wbm2_adr_i(video_dma_adr_o),
+        .wbm2_dat_i(video_dma_wdata_o),
+        .wbm2_dat_o(video_dma_rdata_i),
+        .wbm2_we_i(video_dma_we_o),
+        .wbm2_sel_i(video_dma_sel_o),
+        .wbm2_stb_i(video_dma_stb_o),
+        .wbm2_cti_i(video_dma_cti_o),
+        .wbm2_ack_o(video_dma_ack_i),
+        .wbm2_err_o(),
+        .wbm2_rty_o(),
+        .wbm2_cyc_i(video_dma_cyc_o),
+
+        // 仲裁后的总线, 接 wb_mux_6
         .wbs_adr_o(bus_adr_o),
         .wbs_dat_i(bus_rdata_i),
         .wbs_dat_o(bus_wdata_o),
@@ -467,7 +491,16 @@ module thinpad_top (
     logic [3:0] wbs4_sel_o;
     logic wbs4_we_o;
 
-    wb_mux_5 wb_mux (
+    logic wbs5_cyc_o;
+    logic wbs5_stb_o;
+    logic wbs5_ack_i;
+    logic [31:0] wbs5_adr_o;
+    logic [31:0] wbs5_dat_o;
+    logic [31:0] wbs5_dat_i;
+    logic [3:0] wbs5_sel_o;
+    logic wbs5_we_o;
+
+    wb_mux_6 wb_mux (
         .clk(sys_clk),
         .rst(sys_rst),
 
@@ -561,7 +594,23 @@ module thinpad_top (
         .wbs4_ack_i(wbs4_ack_i),
         .wbs4_err_i('0),
         .wbs4_rty_i('0),
-        .wbs4_cyc_o(wbs4_cyc_o)
+        .wbs4_cyc_o(wbs4_cyc_o),
+
+        // Slave interface 5 (to video registers)
+        // Address range: 0x3000_0000 ~ 0x3000_0FFF
+        .wbs5_addr(32'h3000_0000),
+        .wbs5_addr_msk(32'hFFFF_F000),
+
+        .wbs5_adr_o(wbs5_adr_o),
+        .wbs5_dat_i(wbs5_dat_i),
+        .wbs5_dat_o(wbs5_dat_o),
+        .wbs5_we_o(wbs5_we_o),
+        .wbs5_sel_o(wbs5_sel_o),
+        .wbs5_stb_o(wbs5_stb_o),
+        .wbs5_ack_i(wbs5_ack_i),
+        .wbs5_err_i('0),
+        .wbs5_rty_i('0),
+        .wbs5_cyc_o(wbs5_cyc_o)
     );
 
     /* =========== lab4 MUX end =========== */
@@ -694,6 +743,39 @@ module thinpad_top (
         .timer_irq_o(timer_irq)
     );
 
+    // 视频显示
+    video_top u_video (
+        .clk(sys_clk),
+        .rst(sys_rst),
+
+        .wb_cyc_i(wbs5_cyc_o),
+        .wb_stb_i(wbs5_stb_o),
+        .wb_we_i(wbs5_we_o),
+        .wb_adr_i(wbs5_adr_o),
+        .wb_dat_i(wbs5_dat_o),
+        .wb_sel_i(wbs5_sel_o),
+        .wb_ack_o(wbs5_ack_i),
+        .wb_dat_o(wbs5_dat_i),
+
+        .vdma_cyc_o(video_dma_cyc_o),
+        .vdma_stb_o(video_dma_stb_o),
+        .vdma_we_o(video_dma_we_o),
+        .vdma_cti_o(video_dma_cti_o),
+        .vdma_adr_o(video_dma_adr_o),
+        .vdma_dat_o(video_dma_wdata_o),
+        .vdma_sel_o(video_dma_sel_o),
+        .vdma_ack_i(video_dma_ack_i),
+        .vdma_dat_i(video_dma_rdata_i),
+
+        .video_red(video_red),
+        .video_green(video_green),
+        .video_blue(video_blue),
+        .video_hsync(video_hsync),
+        .video_vsync(video_vsync),
+        .video_de(video_de),
+        .video_clk(video_clk)
+    );
+
     /* =========== lab4 Slaves end =========== */
 
     // The direct UART is used; keep the CPLD UART disconnected from the
@@ -725,11 +807,4 @@ module thinpad_top (
     assign dm9k_ior_n    = 1'b1;
     assign dm9k_cs_n     = 1'b1;
     assign dm9k_pwrst_n  = 1'b1;
-    assign video_red     = 3'b0;
-    assign video_green   = 3'b0;
-    assign video_blue    = 2'b0;
-    assign video_hsync   = 1'b0;
-    assign video_vsync   = 1'b0;
-    assign video_clk     = 1'b0;
-    assign video_de      = 1'b0;
 endmodule
