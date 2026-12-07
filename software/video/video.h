@@ -25,6 +25,9 @@ typedef struct {
 int video_init(void);
 int video_select(const video_source_t* src);
 
+// 原始素材直接播放. 每轮调用, 提交了一帧时返回 1.
+int video_poll(void);
+
 // 领取当前素材的一帧, 处理完成后用原 frame 提交 RGB332 输出.
 int video_next(video_frame_t* frame);
 int video_present(const video_frame_t* frame, const uint8_t* pixels); // 切换素材后提交旧帧返回 0

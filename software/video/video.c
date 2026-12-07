@@ -141,6 +141,17 @@ int video_present(const video_frame_t* frame, const uint8_t* pixels) {
     return 1;
 }
 
+int video_poll(void) {
+    video_frame_t frame;
+    if (!source.frames) {
+        if (initialized) {
+            video_update();
+        }
+        return 0;
+    }
+    return video_next(&frame) && video_present(&frame, frame.pixels);
+}
+
 static int overlaps(const uint8_t* pixels, const uint8_t* fb) {
     uintptr_t a = (uintptr_t)pixels, b = (uintptr_t)fb;
     return fb && (a >= b ? a - b : b - a) < VIDEO_FRAME_BYTES;
