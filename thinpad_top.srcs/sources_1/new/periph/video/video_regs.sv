@@ -44,6 +44,8 @@ module video_regs (
     logic wb_ack_q;
     logic wb_req;
     logic [31:0] status_word;
+    logic [31:0] read_data;
+    logic [31:0] wb_dat_q;
     assign wb_req = wb_cyc_i && wb_stb_i && !wb_ack_q;
     assign wb_ack_o = wb_ack_q;
     assign status_word = {
@@ -58,23 +60,25 @@ module video_regs (
     };
 
     always_comb begin
-        wb_dat_o = 32'b0;
-        if (wb_req && !wb_we_i) begin
+        read_data = 32'b0;
+        if (!wb_we_i) begin
             unique case (wb_adr_i[7:0])
-                8'h00: wb_dat_o = 32'h5649_4431; // ID
-                8'h04: wb_dat_o = status_word; // STATUS
-                8'h0C: wb_dat_o = {28'b0, pattern_sel_q, test_mode_q, enable_q}; // CTRL
-                8'h10: wb_dat_o = fb0_base_q; // FB0_BASE
-                8'h14: wb_dat_o = fb1_base_q; // FB1_BASE
-                8'h18: wb_dat_o = {31'b0, active_buf_i}; // ACTIVE
-                8'h1C: wb_dat_o = frame_count_i; // FRAME_COUNT
-                8'h20: wb_dat_o = {22'b0, line_y_i}; // LINE_Y
-                8'h24: wb_dat_o = {24'b0, bg_color_q}; // BG_COLOR
-                8'h28: wb_dat_o = underrun_count_q; // UNDERRUN
-                default: wb_dat_o = 32'b0;
+                8'h00: read_data = 32'h5649_4431; // ID
+                8'h04: read_data = status_word; // STATUS
+                8'h0C: read_data = {28'b0, pattern_sel_q, test_mode_q, enable_q}; // CTRL
+                8'h10: read_data = fb0_base_q; // FB0_BASE
+                8'h14: read_data = fb1_base_q; // FB1_BASE
+                8'h18: read_data = {31'b0, active_buf_i}; // ACTIVE
+                8'h1C: read_data = frame_count_i; // FRAME_COUNT
+                8'h20: read_data = {22'b0, line_y_i}; // LINE_Y
+                8'h24: read_data = {24'b0, bg_color_q}; // BG_COLOR
+                8'h28: read_data = underrun_count_q; // UNDERRUN
+                default: read_data = 32'b0;
             endcase
         end
     end
+
+    assign wb_dat_o = wb_dat_q;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -88,13 +92,19 @@ module video_regs (
             flip_req_o <= 1'b0;
             flip_now_o <= 1'b0;
             wb_ack_q <= 1'b0;
+            wb_dat_q <= 32'b0;
         end else begin
             flip_req_o <= 1'b0;
             flip_now_o <= 1'b0;
             wb_ack_q <= wb_req;
 
-            if (underrun_pulse_i && underrun_count_q != 32'hFFFF_FFFF)
+            if (wb_req && !wb_we_i) begin
+                wb_dat_q <= read_data;
+            end
+
+            if (underrun_pulse_i && underrun_count_q != 32'hFFFF_FFFF) begin
                 underrun_count_q <= underrun_count_q + 32'd1;
+            end
 
             if (wb_req && wb_we_i) begin
                 unique case (wb_adr_i[7:0])

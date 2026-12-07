@@ -89,6 +89,7 @@ module video_scanout (
     logic [31:0] frame_count_q;
     logic fetch_start_q;
     logic underrun_pulse_q;
+    logic frame_synced_q;
 
     logic cur_ready_next;
     assign cur_ready_next = line_ready[fetch_bank_q] ||
@@ -116,15 +117,21 @@ module video_scanout (
             frame_count_q <= 32'b0;
             fetch_start_q <= 1'b0;
             underrun_pulse_q <= 1'b0;
+            frame_synced_q <= 1'b0;
         end else begin
             fetch_start_q <= 1'b0;
             underrun_pulse_q <= 1'b0;
 
-            if (flip_req || flip_now) flip_pending_q <= 1'b1;
+            if (flip_req || flip_now) begin
+                flip_pending_q <= 1'b1;
+            end
 
-            if (fetch_done_i) line_ready[fetch_done_bank_i] <= 1'b1;
+            if (fetch_done_i) begin
+                line_ready[fetch_done_bank_i] <= 1'b1;
+            end
 
             if (frame_start_w) begin
+                frame_synced_q <= 1'b1;
                 frame_count_q <= frame_count_q + 32'd1;
                 active_buf_q <= flip_pending_q ? ~active_buf_q : active_buf_q;
                 flip_pending_q <= 1'b0;
@@ -132,7 +139,7 @@ module video_scanout (
                 fetch_bank_q <= ~cur_bank;
                 line_ready[~cur_bank] <= 1'b0;
                 fetch_start_q <= 1'b1;
-            end else if (line_end_w) begin
+            end else if (line_end_w && frame_synced_q) begin
                 if (vdata < 12'd599) begin
                     cur_bank <= fetch_bank_q;
                     cur_ready <= cur_ready_next;
