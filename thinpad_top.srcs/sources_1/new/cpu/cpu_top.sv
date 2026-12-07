@@ -82,7 +82,7 @@ module cpu_top (
         logic mem_req; // MEM 需要
         logic mem_we; // MEM 需要
         logic [3:0] mem_sel; // MEM 需要
-        // logic mem_load_is_unsigned;// MEM 需要
+        logic mem_load_is_unsigned; // MEM 需要
         logic [4:0] rd; // WB 需要
         logic [31:0] pc_plus_4; // WB 需要
         logic rf_w_en; // WB 需要
@@ -115,7 +115,7 @@ module cpu_top (
         logic mem_req;
         logic mem_we;
         logic [3:0] mem_sel;
-        // logic mem_load_is_unsigned;
+        logic mem_load_is_unsigned;
 
         // 后续需要
         logic [4:0] rd; // WB 需要
@@ -292,7 +292,7 @@ module cpu_top (
         .mem_req(id_ex_next.mem_req),
         .mem_we(id_ex_next.mem_we),
         .mem_sel(id_ex_next.mem_sel),
-        // .mem_load_is_unsigned(id_ex_next.mem_load_is_unsigned),
+        .mem_load_is_unsigned(id_ex_next.mem_load_is_unsigned),
         .alu_a_sel(id_ex_next.alu_a_sel),
         .alu_b_sel(id_ex_next.alu_b_sel),
         .alu_op(id_ex_next.alu_op),
@@ -483,8 +483,9 @@ module cpu_top (
 
     // 异常处理
     assign jump_misalign = redirect_cond && redirect_target[1];
-    assign mem_misalign = id_ex.mem_req && (id_ex.mem_sel == 4'b1111)
-        && (ex_mem_next.alu_result[1:0] != 2'b00);
+    assign mem_misalign = id_ex.mem_req && (
+        ((id_ex.mem_sel == 4'b1111) && (ex_mem_next.alu_result[1:0] != 2'b00)) ||
+        ((id_ex.mem_sel == 4'b0011) && ex_mem_next.alu_result[0]));
     always_comb begin
         ex_exc_valid = id_ex.exc_valid;
         ex_exc_cause = id_ex.exc_cause;
@@ -532,7 +533,7 @@ module cpu_top (
         ex_mem_next.mem_req = id_ex.mem_req;
         ex_mem_next.mem_we = id_ex.mem_we;
         ex_mem_next.mem_sel = id_ex.mem_sel;
-        // ex_mem_next.mem_load_is_unsigned = id_ex.mem_load_is_unsigned;
+        ex_mem_next.mem_load_is_unsigned = id_ex.mem_load_is_unsigned;
         ex_mem_next.rd = id_ex.rd;
         ex_mem_next.pc_plus_4 = id_ex.pc_plus_4;
         ex_mem_next.rf_w_en = id_ex.rf_w_en;
@@ -555,6 +556,8 @@ module cpu_top (
     // 4. MEM 阶段
     // 内部状态
     logic [31:0] mem_rdata_with_alignment_considered;
+    logic [7:0] load_byte;
+    logic [15:0] load_half;
 
     // 异常处理
     logic [31:0] csr_rdata;
@@ -570,34 +573,54 @@ module cpu_top (
     logic [31:0] mret_target;
 
     assign mem_req = ex_mem.mem_req && !ex_mem.exc_valid;
-    // LW/SW 必须 4 字节对齐: 低 2 位不参与寻址
+    // LW/SW 4 字节对齐, LH/LHU/SH 2 字节对齐, LB/SB 允许非对齐
     assign mem_addr = (ex_mem.mem_sel == 4'b1111)
         ? {ex_mem.alu_result[31:2], 2'b00}
-        : ex_mem.alu_result; // <- 只支持 LB 和 SB 的非对齐访问
+        : (ex_mem.mem_sel == 4'b0011)
+        ? {ex_mem.alu_result[31:1], 1'b0}
+        : ex_mem.alu_result;
     assign mem_wdata = (ex_mem.mem_sel == 4'b0001)
         ? (ex_mem.rf_rdata2 << (8 * ex_mem.alu_result[1:0]))
-        : ex_mem.rf_rdata2; // <- 只支持 LB 和 SB 的非对齐访问
+        : (ex_mem.mem_sel == 4'b0011)
+        ? (ex_mem.rf_rdata2 << (16 * ex_mem.alu_result[1]))
+        : ex_mem.rf_rdata2;
     assign mem_we = ex_mem.mem_we;
     assign mem_sel = (ex_mem.mem_sel == 4'b0001)
-        ? (ex_mem.mem_sel << ex_mem.alu_result[1:0])
-        : ex_mem.mem_sel; // <- 只支持 LB 和 SB 的非对齐访问
+        ? (4'b0001 << ex_mem.alu_result[1:0])
+        : (ex_mem.mem_sel == 4'b0011)
+        ? (4'b0011 << (2 * ex_mem.alu_result[1]))
+        : ex_mem.mem_sel;
 
-    // wb_sel: 0 -> mem_rdata (LB 符号扩展 / LW 整字); 1 -> alu_result; 2 -> pc + 4; 3 -> csr_rdata
-    // LB 情形, 处理对齐
+    // wb_sel: 0 -> mem_rdata (LB/LH 符号扩展、LBU/LHU 零扩展 / LW 整字);
+    // 1 -> alu_result; 2 -> pc + 4; 3 -> csr_rdata
     always_comb begin
-        mem_rdata_with_alignment_considered = '0;
-        case (ex_mem.alu_result[1:0])
-            2'b00: mem_rdata_with_alignment_considered[7:0] = mem_rdata[7:0];
-            2'b01: mem_rdata_with_alignment_considered[7:0] = mem_rdata[15:8];
-            2'b10: mem_rdata_with_alignment_considered[7:0] = mem_rdata[23:16];
-            2'b11: mem_rdata_with_alignment_considered[7:0] = mem_rdata[31:24];
-            default:;
+        mem_rdata_with_alignment_considered = mem_rdata;
+        load_byte = 8'b0;
+        load_half = 16'b0;
+        case (ex_mem.mem_sel)
+            4'b1111: mem_rdata_with_alignment_considered = mem_rdata; // LW
+            4'b0011: begin // LH / LHU
+                load_half = ex_mem.alu_result[1] ? mem_rdata[31:16] : mem_rdata[15:0];
+                mem_rdata_with_alignment_considered = ex_mem.mem_load_is_unsigned
+                    ? {16'b0, load_half}
+                    : {{16{load_half[15]}}, load_half};
+            end
+            default: begin // LB / LBU
+                case (ex_mem.alu_result[1:0])
+                    2'b00: load_byte = mem_rdata[7:0];
+                    2'b01: load_byte = mem_rdata[15:8];
+                    2'b10: load_byte = mem_rdata[23:16];
+                    default: load_byte = mem_rdata[31:24];
+                endcase
+                mem_rdata_with_alignment_considered = ex_mem.mem_load_is_unsigned
+                    ? {24'b0, load_byte}
+                    : {{24{load_byte[7]}}, load_byte};
+            end
         endcase
     end
 
     assign mem_wb_next.wb_data = (ex_mem.wb_sel == 2'b00) ?
-        ((ex_mem.mem_sel == 4'b1111) ? mem_rdata : // 1. 4 Bytes; 2. 1 Byte
-        {{24{mem_rdata_with_alignment_considered[7]}}, mem_rdata_with_alignment_considered[7:0]}) :
+        mem_rdata_with_alignment_considered :
         (ex_mem.wb_sel == 2'b01) ? ex_mem.alu_result :
         (ex_mem.wb_sel == 2'b10) ? ex_mem.pc_plus_4 : csr_rdata;
 

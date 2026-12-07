@@ -9,8 +9,8 @@ module sig_gen(
     output logic rf_w_en, // reg file 写使能
     output logic mem_req, // mem 请求使能
     output logic mem_we, // mem 写使能
-    output logic [3:0] mem_sel, // mem 读写位宽, 0 表示 byte, 1 表示 word
-    // output logic mem_load_is_unsigned, // mem load 的时候是否是signed
+    output logic [3:0] mem_sel, // mem 读写位宽: 0001 byte, 0011 half, 1111 word
+    output logic mem_load_is_unsigned, // load 是否零扩展 (LBU/LHU)
     output logic alu_a_sel, // alu_a 选择
     output logic alu_b_sel, // alu_b 选择
     output logic [3:0] alu_op, // alu_op 选择
@@ -36,6 +36,7 @@ module sig_gen(
         mem_req = 0; // 默认不请求, 不写入
         mem_we = 0;
         mem_sel = 4'b0000;
+        mem_load_is_unsigned = 0;
         alu_a_sel = 0;
         alu_b_sel = 0;
         alu_op = 0;
@@ -74,6 +75,9 @@ module sig_gen(
                     {7'b0000000, 3'b100}: alu_op = 4'd4; // XOR
                     {7'b0000000, 3'b010}: alu_op = 4'd5; // SLT
                     {7'b0000000, 3'b011}: alu_op = 4'd6; // SLTU
+                    {7'b0000000, 3'b001}: alu_op = 4'd7; // SLL
+                    {7'b0000000, 3'b101}: alu_op = 4'd8; // SRL
+                    {7'b0100000, 3'b101}: alu_op = 4'd9; // SRA
                     {7'b0100000, 3'b111}: alu_op = 4'd12; // ANDN
                     {7'b0100000, 3'b100}: alu_op = 4'd13; // XNOR
                     default: begin // 不认识的编码不写寄存器
@@ -124,7 +128,7 @@ module sig_gen(
                 endcase
             end
 
-            5'b00000: begin // LB, LW
+            5'b00000: begin // LB, LH, LW, LBU, LHU
                 alu_a_sel = 0; // reg_rdata1
                 alu_b_sel = 1; // imm
                 alu_op = 0; // ADD
@@ -134,10 +138,11 @@ module sig_gen(
                 rf_w_en = 1;
                 wb_sel = 0; // mem_rdata
                 case (funct3)
-                    3'b000:
-                        mem_sel = 4'b0001; // 1 byte
-                    3'b010:
-                        mem_sel = 4'b1111; // 1 word
+                    3'b000: mem_sel = 4'b0001; // LB
+                    3'b001: mem_sel = 4'b0011; // LH
+                    3'b010: mem_sel = 4'b1111; // LW
+                    3'b100: begin mem_sel = 4'b0001; mem_load_is_unsigned = 1; end // LBU
+                    3'b101: begin mem_sel = 4'b0011; mem_load_is_unsigned = 1; end // LHU
                     default: begin
                         mem_req = 0;
                         rf_w_en = 0;
@@ -147,7 +152,7 @@ module sig_gen(
             end
 
             // S-type
-            5'b01000: begin // SB, SW
+            5'b01000: begin // SB, SH, SW
                 alu_a_sel = 0; // reg_rdata1
                 alu_b_sel = 1; // imm
                 alu_op = 0; // ADD
@@ -156,10 +161,9 @@ module sig_gen(
                 mem_req = 1;
                 mem_we = 1; // 写入
                 case (funct3)
-                    3'b000:
-                        mem_sel = 4'b0001; // 1 byte
-                    3'b010:
-                        mem_sel = 4'b1111; // 1 word
+                    3'b000: mem_sel = 4'b0001; // SB
+                    3'b001: mem_sel = 4'b0011; // SH
+                    3'b010: mem_sel = 4'b1111; // SW
                     default: begin
                         mem_req = 0;
                         mem_we = 0;
