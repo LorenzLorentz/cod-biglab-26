@@ -27,11 +27,15 @@ static int similar(uint32_t a, uint32_t b, unsigned limit) {
            close_channel(a >> 16, b >> 16, limit);
 }
 
+int denoise_sample_changed(uint32_t history, uint8_t current) {
+    return !similar(history, expand(current), CUT_LIMIT);
+}
+
 int denoise_scene_cut(const uint32_t* history, const uint8_t* src, unsigned width, unsigned height) {
     unsigned changed = 0, samples = 0;
     for (unsigned y = 0; y < height; y += 16) {
         for (unsigned x = 0; x < width; x += 16) {
-            changed += !similar(history[y * width + x], expand(src[y * width + x]), CUT_LIMIT);
+            changed += denoise_sample_changed(history[y * width + x], src[y * width + x]);
             ++samples;
         }
     }
