@@ -11,9 +11,9 @@ out=/tmp/thinpad-video
 mkdir -p "$out"
 cc=${CC:-riscv64-unknown-elf-gcc}
 objcopy=${OBJCOPY:-${cc%gcc}objcopy}
-"$cc" -march=rv32i_zicsr -mabi=ilp32 -msmall-data-limit=0 -O2 -nostdlib -nostartfiles -fno-builtin -fsigned-char \
+"$cc" -march=rv32i_zicsr -mabi=ilp32 -msmall-data-limit=0 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -nostdlib -nostartfiles -fno-builtin -fsigned-char \
     -Isoftware/npu/bench -T software/npu/bench/link.ld software/npu/bench/crt0.S \
-    software/video/demo.c software/video/video.c software/video/denoise.c -lgcc -o "$out/demo.elf"
+    software/video/demo.c software/video/video.c software/video/denoise.c software/npu/npu.c -lgcc -o "$out/demo.elf"
 "$objcopy" -O binary "$out/demo.elf" "$out/demo.bin"
 ```
 
@@ -42,6 +42,7 @@ wc -c "$out/picture.rgb" "$out/a.rgb" "$out/b.rgb"
 cp "$out/picture.rgb" "$out/media.bin"
 dd if="$out/a.rgb" of="$out/media.bin" bs=4096 seek=128 conv=notrunc
 dd if="$out/b.rgb" of="$out/media.bin" bs=4096 seek=512 conv=notrunc
+dd if=/dev/zero of="$out/media.bin" bs=4096 seek=1023 count=1 conv=notrunc
 ```
 
 ## 接入去噪应用
@@ -60,17 +61,28 @@ dd if="$out/b.rgb" of="$out/media.bin" bs=4096 seek=512 conv=notrunc
 - **复用输出缓冲**　两个独立缓冲可以轮换。复用前先确认旧任务已停止写入，再检查 `video_in_use(output)`。
   返回 0 表示显示端已释放整个帧区间。旧任务仍在写时，新任务使用另一块空闲缓冲。
 
-## 演示时域降噪
+## 连续视频的 NPU 降噪
 
-按 `2` 或 `3` 播放视频, 再按小写 `n` 在原片与降噪版之间切换. 第一次启用时, CPU 在播放原片的同时分块处理所选片段. 完成后从第 0 帧播放结果, 串口输出 `denoise ticks=0x........`. 该值是准备整段三帧素材的耗时, 单位为 10 MHz 的 mtime 计数, 除以 10000 得到毫秒. 在同一段视频上再次切换时复用结果. 处理中按 `1/2/3` 可立即选择其他素材. 单张图片和每段视频的首帧保持原样.
+复位后，带有连续帧描述的 ExtRAM 镜像会从第 0 帧开始降噪播放。小写 `n` 切换原片和降噪，`1` 从头播放。
 
-采用选择性递归时域滤波. 对同位置的 RGB332 像素, 若任一通道与历史值相差超过该通道的 1.5 个色阶, 三个通道均采用当前像素. 历史重置后的第一次混合对两帧取等权平均. 此后, 变化较小的像素按通道计算 `(3 × 历史 + 当前) / 4`. 历史保留 5 位小数, 写入显示缓冲时才舍入为 RGB332. 每隔 16 行、16 列采样比较相邻输入帧, 若超过一半的采样点发生明显变化, 就在整帧重置历史. 这种方法针对帧间随机噪声, 很慢的运动仍可能出现拖影. 算法参考原论文第 3.1 节的时域部分, 这里直接处理 RGB332 输入. [选择性递归时域滤波原文](https://telin.ugent.be/~sanja/Papers/VideoDenSPIE03.pdf)
+| RGB332 输入 | 每个 ExtRAM 镜像最多容纳 | VGA 显示 |
+|---|---:|---|
+| 100×75 | 559 帧 | 最近邻放大 8 倍到 800×600 |
+| 200×150 | 139 帧 | 最近邻放大 4 倍到 800×600 |
+| 800×600 | 8 帧 | 逐像素输出 |
 
-输入仍按上表放在 ExtRAM. 两个输出帧由链接器放入 BaseRAM 的 `.bss`, 共 960000 字节. CPU 每次取同一位置的 128 个像素, 依次处理三帧, 仅需 384 字节的像素历史. 所有帧算完后才提交降噪结果, 循环播放沿用素材的刷新间隔. 可以用同一张图片生成每帧噪点不同的测试短片, 与带有移动边缘的视频分别对比:
+连续裸帧从 ExtRAM 偏移 0 开始；最后 16 字节依次为四字节标识 `DNS1`、宽、高、帧数，三个数均为小端 uint32。使用上节的图片和双短片布局时，须清零这个标识；用该节命令生成的完整镜像已清零。旧布局按 `2` 或 `3` 选择原片，再按 `n` 开启原分辨率降噪。
 
-```sh
-ffmpeg -loop 1 -framerate 6 -i picture.png -vf "$fit,format=yuv444p,noise=alls=24:allf=t+u" \
-    -frames:v 3 -sws_dither none -pix_fmt rgb8 -f rawvideo "$out/noisy.rgb"
-```
+播放器每次只向图形库领取一帧。在输入分辨率上完成滤波，再放大到空闲的 VGA 帧缓冲并提交。切镜、重新选片和循环回到开头均重建历史。下一帧耗时超过 1/6 秒时，屏幕延长显示上一帧，播放器仍按序处理每个输入帧。BaseRAM 为两张显示帧保留 960000 字节，为最大输入尺寸的历史保留 1920000 字节。片段长度只受 ExtRAM 输入容量限制。
 
-将 `noisy.rgb` 作为素材 A 写入 ExtRAM 偏移 `0x080000`, 用 `2` 和 `n` 观察同一段素材在两种模式下的闪烁程度.
+### 阵列计算
+
+采用运动自适应递归时域滤波，叠加两点水平空间平均。CPU 解包 RGB332、判断边缘和运动。NPU 通过 `npu_matmul_best` 为每个像素的三个通道计算加权和。输入按最多 64 个像素分块，矩阵形状为 `M×12` 乘 `12×4`。前三个输出是 RGB，DMA 将 INT32 结果写回 SRAM，CPU 完成舍入并保留 5 位小数的历史。播放器链接团队的 NPU 驱动，运行入口是 `software/video/demo.c`。
+
+| 帧状态 | NPU 每个通道的计算，记当前像素为 C、右邻为 R、上一帧历史为 H |
+|---|---|
+| 首帧或切镜 | (C + R) / 2 |
+| 重建历史后的第二帧 | (C + R + 2H) / 4 |
+| 后续帧 | (C + R + 6H) / 8 |
+
+右邻与当前任一通道相差超过 1.5 个色阶时，用当前像素代替右邻；行末同样处理。历史与当前任一通道相差超过 1.5 个色阶时，三个通道都采用当前像素。每隔 16 行、16 列采样一次；若超过半数采样点有通道相差超过 2.5 个色阶，整帧重新建立历史。

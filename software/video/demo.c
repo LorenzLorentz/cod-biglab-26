@@ -1,102 +1,137 @@
 #include "video.h"
 #include "denoise.h"
 
-#define UART_BASE 0x10000000ul
-#define UART_DATA (UART_BASE + 0x00)
-#define UART_STATUS (UART_BASE + 0x05)
-#define UART_RX_READY (1u << 0)
-#define UART_TX_READY (1u << 5)
-#define MTIME_LO 0x0200bff8u
+#define UART_DATA (*(volatile uint8_t*)0x10000000u)
+#define UART_STATUS (*(volatile uint8_t*)0x10000005u)
+#define MTIME_LO (*(volatile uint32_t*)0x0200bff8u)
+#define FRAME_TICKS (10000000u / 6)
+#define EXTRAM ((const uint8_t*)0x80400000u)
+#define CLIP_FOOTER ((const volatile uint32_t*)0x807ffff0u)
+#define CLIP_MAGIC 0x31534e44u
 
-enum { CLIP_FRAMES = 3, CHUNK_PIXELS = 128 };
+typedef struct {
+    const uint8_t* pixels;
+    unsigned width, height, count, scale;
+} clip_t;
 
-// ExtRAM 预装一张图片和两段三帧视频, 按 1/2/3 选择.
-static const video_source_t sources[] = {
-    {(const uint8_t*)0x80400000u, 1, 1, 0},
-    {(const uint8_t*)0x80480000u, CLIP_FRAMES, 12, 1},
-    {(const uint8_t*)0x80600000u, CLIP_FRAMES, 12, 1},
+// 默认布局沿用队友播放器的图片和两段视频.
+static const clip_t legacy[] = {
+    {EXTRAM, 800, 600, 1, 1},
+    {EXTRAM + 0x80000, 800, 600, 3, 1},
+    {EXTRAM + 0x200000, 800, 600, 3, 1},
 };
+static clip_t packed;
+static const clip_t* clip;
+static uint32_t history[VIDEO_FRAME_BYTES];
+static uint32_t buffers[2][VIDEO_FRAME_BYTES / 4];
+static uint8_t row_pixels[VIDEO_WIDTH];
+static video_frame_t frame;
+static denoise_mode_t mode;
+static const uint8_t* input;
+static uint8_t* output;
+static unsigned row, selected;
+static int enabled, processing, paced;
+static uint32_t last_present;
 
-static uint8_t filtered[CLIP_FRAMES - 1][VIDEO_FRAME_BYTES] __attribute__((aligned(4)));
-static unsigned selected, prepared_pixels;
-static int denoise_enabled;
-
-static void uart_putc(char c) {
-    while (!(*(volatile uint8_t*)(uintptr_t)UART_STATUS & UART_TX_READY)) {}
-    *(volatile uint8_t*)(uintptr_t)UART_DATA = (uint8_t)c;
+static int read_clip(void) {
+    if (CLIP_FOOTER[0] != CLIP_MAGIC) return 0;
+    unsigned w = CLIP_FOOTER[1], h = CLIP_FOOTER[2], count = CLIP_FOOTER[3];
+    unsigned scale;
+    if (w == 800 && h == 600) scale = 1;
+    else if (w == 200 && h == 150) scale = 4;
+    else if (w == 100 && h == 75) scale = 8;
+    else return -1;
+    if (!count || count > (0x400000u - 16) / (w * h)) return -1;
+    packed = (clip_t){EXTRAM, w, h, count, scale};
+    return 1;
 }
 
-static void report_time(uint32_t ticks) {
-    const char* prefix = "denoise ticks=0x";
-    while (*prefix) uart_putc(*prefix++);
-    for (int shift = 28; shift >= 0; shift -= 4)
-        uart_putc("0123456789abcdef"[(ticks >> shift) & 15]);
-    uart_putc('\n');
+static void select_clip(unsigned index, int denoise) {
+    const clip_t* next = packed.count ? &packed : &legacy[index];
+    video_source_t src = {0, next->count, (denoise || next->scale > 1) ? 1u : 12u, 1};
+    if (video_select(&src)) {
+        clip = next;
+        selected = index;
+        enabled = denoise;
+        processing = 0;
+        paced = 0;
+    }
 }
 
-static void select_view(unsigned index, int enabled) {
-    if (!video_select(&sources[index])) return;
-    if (selected != index || prepared_pixels != VIDEO_FRAME_BYTES)
-        prepared_pixels = 0;
-    selected = index;
-    denoise_enabled = enabled;
+static void start_frame(void) {
+    if (!video_next(&frame)) return;
+    input = clip->pixels + frame.index * (clip->width * clip->height);
+    if (!enabled && clip->scale == 1) {
+        video_present(&frame, input);
+        return;
+    }
+    // 领帧成功时上一笔翻页已完成, 两个独立的缓冲至少有一个空闲.
+    output = (uint8_t*)buffers[0];
+    if (video_in_use(output)) output = (uint8_t*)buffers[1];
+    if (enabled) {
+        if (!frame.index || denoise_scene_cut(history, input, clip->width, clip->height))
+            mode = DENOISE_RESET;
+        else
+            mode = mode == DENOISE_RESET ? DENOISE_WARMUP : DENOISE_TRACK;
+    }
+    row = 0;
+    processing = 1;
 }
 
-static void prepare_chunk(void) {
-    static denoise_pixel_t history[CHUNK_PIXELS];
-    static denoise_mode_t modes[CLIP_FRAMES];
-    static uint32_t started;
-    const video_source_t* source = &sources[selected];
-    if (!denoise_enabled || source->count == 1 || prepared_pixels == VIDEO_FRAME_BYTES) return;
-
-    if (prepared_pixels == 0) {
-        for (unsigned i = 0; i < CLIP_FRAMES - 1; ++i)
-            if (video_in_use(filtered[i])) return;
-        started = *(volatile uint32_t*)(uintptr_t)MTIME_LO;
-        modes[0] = DENOISE_RESET;
-        for (unsigned i = 1; i < source->count; ++i) {
-            const uint8_t* curr = source->frames + i * VIDEO_FRAME_BYTES;
-            if (denoise_scene_cut(curr - VIDEO_FRAME_BYTES, curr, VIDEO_WIDTH, VIDEO_HEIGHT))
-                modes[i] = DENOISE_RESET;
-            else
-                modes[i] = modes[i - 1] == DENOISE_RESET ? DENOISE_WARMUP : DENOISE_TRACK;
+static void enlarge_row(uint32_t* dst, const uint8_t* pixels, unsigned width, unsigned scale) {
+    for (unsigned x = 0; x < width; ++x) {
+        uint32_t pair = pixels[x] | ((uint32_t)pixels[x] << 8);
+        uint32_t word = pair | (pair << 16);
+        *dst++ = word;
+        if (scale == 8) *dst++ = word;
+    }
+    // 首行已按整字展开, 其余显示行直接复制.
+    const uint32_t* first = dst - VIDEO_WIDTH / 4;
+    for (unsigned y = 1; y < scale; ++y) {
+        for (unsigned x = 0; x < VIDEO_WIDTH / 4; x += 4) {
+            dst[x] = first[x];
+            dst[x + 1] = first[x + 1];
+            dst[x + 2] = first[x + 2];
+            dst[x + 3] = first[x + 3];
         }
+        dst += VIDEO_WIDTH / 4;
     }
-    unsigned count = VIDEO_FRAME_BYTES - prepared_pixels;
-    if (count > CHUNK_PIXELS) count = CHUNK_PIXELS;
-    const uint8_t* src = source->frames + prepared_pixels;
-    denoise_span(history, src, 0, count, DENOISE_RESET);
-    for (unsigned i = 1; i < source->count; ++i) {
-        src += VIDEO_FRAME_BYTES;
-        denoise_span(history, src, filtered[i - 1] + prepared_pixels, count, modes[i]);
+}
+
+static void process_row(void) {
+    unsigned offset = row * clip->width;
+    const uint8_t* pixels = input + offset;
+    uint8_t* dst = output + row * clip->scale * VIDEO_WIDTH;
+    if (enabled) {
+        uint8_t* result = clip->scale == 1 ? dst : row_pixels;
+        denoise_row(history + offset, pixels, result, clip->width, mode);
+        pixels = result;
     }
-    prepared_pixels += count;
-    if (prepared_pixels == VIDEO_FRAME_BYTES) {
-        report_time(*(volatile uint32_t*)(uintptr_t)MTIME_LO - started);
-        video_select(source);
-    }
+    if (clip->scale > 1) enlarge_row((uint32_t*)dst, pixels, clip->width, clip->scale);
+    ++row;
 }
 
 int main(void) {
-    if (!video_init() || !video_select(&sources[0])) {
-        return 1;
-    }
+    int has_clip = read_clip();
+    if (has_clip < 0 || !video_init()) return 1;
+    select_clip(0, has_clip);
     for (;;) {
-        if (*(volatile signed char*)(uintptr_t)UART_STATUS & UART_RX_READY) {
-            int key = *(volatile signed char*)(uintptr_t)UART_DATA;
-            if (key >= '1' && key <= '3') {
-                select_view((unsigned)(key - '1'), denoise_enabled);
-            } else if (key == 'n') {
-                select_view(selected, !denoise_enabled);
-            }
+        if (UART_STATUS & 1) {
+            int key = UART_DATA;
+            if (key == 'n') select_clip(selected, !enabled);
+            else if (key == '1' || (!packed.count && (key == '2' || key == '3')))
+                select_clip((unsigned)(key - '1'), enabled);
         }
-        video_frame_t frame;
-        if (video_next(&frame)) {
-            const uint8_t* pixels = frame.pixels;
-            if (denoise_enabled && prepared_pixels == VIDEO_FRAME_BYTES && frame.index > 0)
-                pixels = filtered[frame.index - 1];
-            video_present(&frame, pixels);
+        if (!processing) start_frame();
+        if (!processing) continue;
+        if (row < clip->height) process_row();
+        if (row == clip->height) {
+            // 计算和显示间隔重叠. 慢帧一完成就提交, 保持输入顺序.
+            if (paced && MTIME_LO - last_present < FRAME_TICKS) continue;
+            video_present(&frame, output);
+            last_present = MTIME_LO;
+            paced = 1;
+            processing = 0;
         }
-        prepare_chunk();
     }
 }

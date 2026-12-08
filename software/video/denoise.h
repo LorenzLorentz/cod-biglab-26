@@ -3,17 +3,13 @@
 
 #include <stdint.h>
 
-typedef struct {
-    uint8_t r, g, b;
-} denoise_pixel_t;
-
 typedef enum { DENOISE_RESET, DENOISE_WARMUP, DENOISE_TRACK } denoise_mode_t;
 
-// 首帧和切镜帧用 RESET, 随后一帧用 WARMUP, 其余用 TRACK.
-// dst 可与 src 相同. RESET 时可传空 dst, 单独初始化历史.
-void denoise_span(denoise_pixel_t* history, const uint8_t* src, uint8_t* dst,
-                  unsigned count, denoise_mode_t mode);
+// 每个像素的历史保留 RGB 三个通道, 每个通道有 5 位小数.
+int denoise_scene_cut(const uint32_t* history, const uint8_t* src, unsigned width, unsigned height);
 
-int denoise_scene_cut(const uint8_t* prev, const uint8_t* curr, unsigned width, unsigned height);
+// 输入和输出各为一整行, 不重叠. 首帧或切镜使用 RESET.
+void denoise_row(uint32_t* history, const uint8_t* src, uint8_t* dst,
+                 unsigned width, denoise_mode_t mode);
 
 #endif
