@@ -63,7 +63,13 @@ dd if=/dev/zero of="$out/media.bin" bs=4096 seek=1023 count=1 conv=notrunc
 
 ## 连续视频的 NPU 降噪
 
-复位后，带有连续帧描述的 ExtRAM 镜像会从第 0 帧开始降噪播放。小写 `n` 切换原片和降噪，`1` 从头播放。
+用 6 fps 的输入准备一段视频。例如，下面的命令取 20 秒，共 120 帧。把生成的 `demo.bin` 写到 BaseRAM 偏移 0，`clip.bin` 写到 ExtRAM 偏移 0，复位即从第 0 帧开始降噪播放。小写 `n` 切换原片和降噪，`1` 从头播放。两种操作都会丢弃正在制作的帧，并从新片段的首帧重新建立历史。
+
+```sh
+ffmpeg -i input.mp4 -t 20 -vf 'fps=6,scale=100:75:force_original_aspect_ratio=decrease,pad=100:75:(ow-iw)/2:(oh-ih)/2' \
+    -sws_dither none -pix_fmt rgb8 -f rawvideo "$out/clip.rgb"
+python3 software/video/pack_clip.py --size 100x75 "$out/clip.rgb" "$out/clip.bin"
+```
 
 | RGB332 输入 | 每个 ExtRAM 镜像最多容纳 | VGA 显示 |
 |---|---:|---|
@@ -71,7 +77,7 @@ dd if=/dev/zero of="$out/media.bin" bs=4096 seek=1023 count=1 conv=notrunc
 | 200×150 | 139 帧 | 最近邻放大 4 倍到 800×600 |
 | 800×600 | 8 帧 | 逐像素输出 |
 
-连续裸帧从 ExtRAM 偏移 0 开始；最后 16 字节依次为四字节标识 `DNS1`、宽、高、帧数，三个数均为小端 uint32。使用上节的图片和双短片布局时，须清零这个标识；用该节命令生成的完整镜像已清零。旧布局按 `2` 或 `3` 选择原片，再按 `n` 开启原分辨率降噪。
+打包工具只做帧数校验和镜像封装。连续裸帧从 ExtRAM 偏移 0 开始；最后 16 字节依次为四字节标识 `DNS1`、宽、高、帧数，三个数均为小端 uint32。使用上节的图片和双短片布局时，须清零这个标识；用该节命令生成的完整镜像已清零。旧布局按 `2` 或 `3` 选择原片，再按 `n` 开启原分辨率降噪。
 
 播放器每次只向图形库领取一帧。在输入分辨率上完成滤波，再放大到空闲的 VGA 帧缓冲并提交。切镜、重新选片和循环回到开头均重建历史。下一帧耗时超过 1/6 秒时，屏幕延长显示上一帧，播放器仍按序处理每个输入帧。BaseRAM 为两张显示帧保留 960000 字节，为最大输入尺寸的历史保留 1920000 字节。片段长度只受 ExtRAM 输入容量限制。
 
