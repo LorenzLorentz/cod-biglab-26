@@ -1,8 +1,35 @@
-# 图片和视频播放
+# 视频降噪与播放
 
 `video.c` 驱动 ThinPAD 的 VGA 双缓冲。每帧 800×600，每行 800 字节，从左到右、从上到下排列。每像素一个字节，高三位是红色，中三位是绿色，低两位是蓝色（RGB332）。一帧共 480000 字节，首地址按 4 字节对齐，整帧放在物理 SRAM 的 `[0x80000000, 0x80800000)` 内。应用分配缓冲时要避开程序、栈和其他素材。
 
-## 运行示例
+## 将输入视频导出为降噪 MP4
+
+离线转换使用 ThinPAD 的 NPU 逐帧计算。电脑从文件解码，按顺序将 RGB332 帧发给板卡，收到每一帧的滤波结果后按原视频的时间戳编码成新文件。文件的播放速度由输入时间戳决定，计算耗时只影响导出需要等多久。输出保留输入的播放尺寸、帧数和可变帧间隔。板上只保存当前帧和时域历史，视频长度由电脑磁盘空间决定。
+
+在仓库根目录编译离线固件。将 `offline.bin` 写到 **BaseRAM 偏移 0** 并复位 CPU。输入视频保留在电脑上。
+
+```sh
+out=/tmp/thinpad-video
+mkdir -p "$out"
+cc=${CC:-riscv64-unknown-elf-gcc}
+objcopy=${OBJCOPY:-${cc%gcc}objcopy}
+"$cc" -march=rv32i_zicsr -mabi=ilp32 -msmall-data-limit=0 -O2 -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -Isoftware/npu/bench \
+    -T software/npu/bench/link.ld software/npu/bench/crt0.S software/video/offline.c \
+    software/video/denoise.c software/npu/npu.c -lgcc -o "$out/offline.elf"
+"$objcopy" -O binary "$out/offline.elf" "$out/offline.bin"
+```
+
+电脑需要 FFmpeg、ffprobe 和 Python 的 `pyserial`。把下例中的设备名替换为板卡串口。
+
+```sh
+python3 -m pip install pyserial
+python3 software/video/offline.py input.mp4 denoised.mp4 --port /dev/ttyUSB0
+```
+
+程序使用首条视频轨。板上保留 RGB332 色深，支持最多 2073600 个像素、宽度最多 4096 的帧，包括 800×600 和 1920×1080。输出采用无损 RGB H.264 编码已经量化的滤波结果。AAC、MP3、ALAC、AC-3 和 E-AC-3 音轨直接复制，其他音轨转为 AAC。程序在输出目录暂存未压缩的 RGB24 视频，每帧约占 `宽 × 高 × 3` 字节。转换成功后生成指定的新 MP4 并清理临时文件；中断串口传输后，复位离线固件即可重新开始。
+
+## VGA 播放示例
 
 在仓库根目录编译。示例复用 NPU benchmark 的启动代码和链接脚本，用 `-msmall-data-limit=0` 把播放器状态放入启动时会清零的 `.bss`，CPU 复位后会从默认图片重新播放。
 
@@ -61,7 +88,7 @@ dd if=/dev/zero of="$out/media.bin" bs=4096 seek=1023 count=1 conv=notrunc
 - **复用输出缓冲**　两个独立缓冲可以轮换。复用前先确认旧任务已停止写入，再检查 `video_in_use(output)`。
   返回 0 表示显示端已释放整个帧区间。旧任务仍在写时，新任务使用另一块空闲缓冲。
 
-## 连续视频的 NPU 降噪
+## VGA 逐帧降噪预览
 
 用 6 fps 的输入准备一段视频。例如，下面的命令取 20 秒，共 120 帧。把生成的 `demo.bin` 写到 BaseRAM 偏移 0，`clip.bin` 写到 ExtRAM 偏移 0，复位即从第 0 帧开始降噪播放。小写 `n` 切换原片和降噪，`1` 从头播放。两种操作都会丢弃正在制作的帧，并从新片段的首帧重新建立历史。
 
