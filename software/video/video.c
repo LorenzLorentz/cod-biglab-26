@@ -66,6 +66,10 @@ int video_select(const video_source_t* src) {
 }
 
 static uint32_t video_update(void) {
+    // 末帧翻页完成后停止读取 STATUS.
+    if (!queued && next_index == source.count) {
+        return 0;
+    }
     uint32_t status = video_read(VIDEO_REG_STATUS);
     if (queued) {
         if ((status & VIDEO_STATUS_ACTIVE) != previous_active) {
