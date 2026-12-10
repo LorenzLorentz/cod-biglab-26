@@ -48,6 +48,7 @@ python3 run_board.py run --cfg 0x... # bit31=micro, [8:6]=reps-1, [5:3]=ver, [2:
 - 单独的总线请求可直接转发, 同时请求时按轮询仲裁.
   SRAM 对普通读预取下一字, 普通写和 burst 写在完整的写脉冲结束时应答.
 - `mt=64, kt=1` 用于长行块, `mt=32, kt=2` 用于较短的行块. 当整个 K 维能一次装入时可合用两个 bank. DMA 步长超过 16 位时走 v3.
+- 非恒等映射的 A/B/C 可用 bounce arena 中转: 用 `-DNPU_DMA_BOUNCE` 编译后, 输入先拷入物理连续的 arena, 输出 DMA 完成后拷回; 开启分页后调用 `npu_dma_set_bounce(1)`. `EXTRA_CFLAGS=-DNPU_DMA_FORCE_BOUNCE ./run_sim.sh ...` 会自动启用并强制走慢路径验证. arena 默认每缓冲区 64KB, 可用 `-DNPU_DMA_ARENA_SIZE=...` 覆盖.
 
 下表为本地 50 MHz 整机仿真的 v4 结果. 五种规模各连续运行五轮, 每轮重新初始化 A/B, 端到端周期取后三轮均值.
 仓内 `bench.c` 在末轮校验 C. `M <= 16` 时逐元素比较, 更大时每隔 `M/8` 行抽一行.

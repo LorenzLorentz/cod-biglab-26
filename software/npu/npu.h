@@ -87,10 +87,17 @@ npu_counts_t npu_matmul_v3(const int8_t* A, const int8_t* B, int32_t* C, int m, 
 // 参数化分块: 一次 TMUL 算 mt 行; jt 个 4 列 C 面板常驻 L0C;
 // kt 个 4 列 A 子块常驻 L0A. 要求 mt*jt <= 64、mt*kt <= 64.
 npu_counts_t npu_matmul_tiled(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k, int mt, int jt, int kt);
-// v4: DMA 行内突发搬运, L0 双 bank 预取, 按列块提交指令组
-// DMA 缓冲区使用 BaseRAM/ExtRAM 连续物理地址, 软件映射其他地址时可直接调用 v3.
+// v4: DMA 行内突发搬运, L0 双 bank 预取, 按列块提交指令组.
+// 默认只 DMA 恒等映射的物理 SRAM (0x8000_0000..0x807F_FFFF).
+// 用 -DNPU_DMA_BOUNCE 编译后, 其他缓冲区通过物理连续的 bounce arena 中转:
+// 输入先拷入, 输出 DMA 完成后拷回. 开启分页时启用该宏并调用
+// npu_dma_set_bounce(1); -DNPU_DMA_FORCE_BOUNCE 会自动启用并强制走慢路径.
+// arena 默认每缓冲区 64KB, 可用 -DNPU_DMA_ARENA_SIZE=... 覆盖.
 npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int m, int n, int k);
-// best 沿用 v4 的 DMA 地址约定. 分页时, 非恒等映射的缓冲区请用 v3.
+// 0: 允许 v4 直接 DMA 恒等映射的物理 SRAM 指针; 1: 全部走 bounce arena.
+// 未用 -DNPU_DMA_BOUNCE 编译时为空操作.
+void npu_dma_set_bounce(int enable);
+// best 默认使用 v4. 分页且缓冲区非恒等映射时, 先调用 npu_dma_set_bounce(1).
 static inline npu_counts_t npu_matmul_best(const int8_t* A, const int8_t* B,
                                            int32_t* C, int m, int n, int k) {
     return npu_matmul_v4(A, B, C, m, n, k);
