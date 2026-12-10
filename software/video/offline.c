@@ -59,7 +59,7 @@ static void filter(unsigned width, unsigned height, denoise_mode_t mode) {
             for (unsigned x = 0; x < width; ++x)
                 row_history[x] = previous(offset + x);
         }
-        denoise_row(row_history, pixels + offset, result, width, mode);
+        denoise_row(row_history, pixels, width, height, offset / width, result, mode);
         for (unsigned x = 0; x < width; ++x) {
             uint32_t h = row_history[x];
             *at(offset + x) = (history_t){h, h >> 8, h >> 16};

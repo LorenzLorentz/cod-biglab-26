@@ -7,7 +7,7 @@
 将视频一次性预装到 ExtRAM，接好 VGA 显示器。复位后，CPU 逐帧调用 NPU，把整段降噪结果写回 ExtRAM，再用图形库按输入帧的显示时长循环播放。播放时，VGA 控制器通过 DMA 从 SRAM 取像素。串口只用于可选的按键控制，板卡可以独立播放。
 
 1. 按下文「VGA 播放示例」的编译命令生成 `demo.bin`。
-2. 在电脑上运行下面的命令生成素材镜像。例如，400×300 可以同时保存 15 帧的原片与降噪结果。打包工具使用 FFmpeg 和 ffprobe，按原比例缩放并用黑边填充。
+2. 在电脑上运行下面的命令生成素材镜像。例如，400×300 可以同时保存 17 帧的原片与降噪结果。打包工具使用 FFmpeg 和 ffprobe，按原比例缩放并用黑边填充。
 3. 将 `demo.bin` 写入 BaseRAM 偏移 0，将 `clip.bin` 写入 ExtRAM 偏移 0，然后复位。屏幕先显示测试图，整段算完后自动播放降噪版。
 4. 需要对照时，通过 115200 串口发送小写 `n`，在原片和降噪版之间切换。发送 `1` 从头播放当前版本。重播与切换直接读取已存好的帧。
 
@@ -117,7 +117,7 @@ dd if=/dev/zero of="$out/media.bin" bs=4096 seek=1023 count=1 conv=notrunc
 用 6 fps 的输入准备一段视频。例如，下面的命令取 20 秒，共 120 帧。把生成的 `demo.bin` 写到 BaseRAM 偏移 0，`clip.bin` 写到 ExtRAM 偏移 0，复位即从第 0 帧开始降噪播放。小写 `n` 切换原片和降噪，`1` 从头播放。两种操作都会丢弃正在制作的帧，并从新片段的首帧重新建立历史。
 
 ```sh
-ffmpeg -i input.mp4 -t 20 -vf 'fps=6,scale=100:75:force_original_aspect_ratio=decrease,pad=100:75:(ow-iw)/2:(oh-ih)/2' \
+ffmpeg -i input.mp4 -t 20 -vf 'fps=6,format=rgb24,scale=100:75:force_original_aspect_ratio=decrease,pad=100:75:(ow-iw)/2:(oh-ih)/2' \
     -sws_dither none -pix_fmt rgb8 -f rawvideo "$out/clip.rgb"
 python3 software/video/pack_clip.py --size 100x75 "$out/clip.rgb" "$out/clip.bin"
 ```
@@ -142,4 +142,4 @@ python3 software/video/pack_clip.py --size 100x75 "$out/clip.rgb" "$out/clip.bin
 | 重建历史后的第二帧 | (C + R + 2H) / 4 |
 | 后续帧 | (C + R + 6H) / 8 |
 
-右邻与当前任一通道相差超过 1.5 个色阶时，用当前像素代替右邻；行末同样处理。历史与当前任一通道相差超过 1.5 个色阶时，三个通道都采用当前像素。每隔 16 行、16 列采样一次；若超过半数采样点有通道相差超过 2.5 个色阶，整帧重新建立历史。
+右邻与当前任一通道相差超过 3 个色阶时，用当前像素代替右邻；行末同样处理。历史与当前任一通道相差超过 3 个色阶时，三个通道都采用当前像素。每隔 16 行、16 列采样一次；若超过半数采样点有通道相差超过 5 个色阶，整帧重新建立历史。阈值高于 RGB332 的量化噪声；调高更平滑，代价是慢速运动可能拖影。

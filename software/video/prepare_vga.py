@@ -4,6 +4,7 @@ import argparse
 from fractions import Fraction
 import json
 from pathlib import Path
+import random
 import struct
 import subprocess
 
@@ -41,12 +42,34 @@ def frame_durations(source, count):
     return ticks
 
 
-def prepare(source, output, width, height):
+def add_noise(pixels, level, seed):
+    """按 RGB332 色阶给每一帧加时域均匀噪声, 用来检验板上降噪."""
+    if level <= 0:
+        return pixels
+    rng = random.Random(seed)
+    rand = rng.randint
+    out = bytearray(pixels)
+    for i, v in enumerate(out):
+        r = (v >> 5) + rand(-level, level)
+        g = ((v >> 2) & 7) + rand(-level, level)
+        b = (v & 3) + rand(-level, level)
+        if r < 0: r = 0
+        elif r > 7: r = 7
+        if g < 0: g = 0
+        elif g > 7: g = 7
+        if b < 0: b = 0
+        elif b > 3: b = 3
+        out[i] = (r << 5) | (g << 2) | b
+    return bytes(out)
+
+
+def prepare(source, output, width, height, noise=0, seed=1234):
     if output.exists():
         raise ValueError("输出文件已存在, 请指定新的镜像路径")
     frame_bytes = width * height
     limit = (RAM_BYTES - FOOTER.size) // (2 * frame_bytes + 4)
-    fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+    # 先转 RGB 再缩放: yuv420p 会把奇数行数(如 75)取整成 74/76, pad 随之失败.
+    fit = (f"format=rgb24,scale={width}:{height}:force_original_aspect_ratio=decrease,"
            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
     pixels = subprocess.check_output([
         "ffmpeg", "-nostdin", "-v", "error", "-i", source, "-map", "0:V:0",
@@ -58,6 +81,7 @@ def prepare(source, output, width, height):
         raise ValueError("素材没有完整的视频帧")
     if count > limit:
         raise ValueError(f"{width}x{height} 同时保存原片和结果最多容纳 {limit} 帧")
+    pixels = add_noise(pixels, noise, seed)
     ticks = frame_durations(source, count)
     image = bytearray(RAM_BYTES)
     image[:len(pixels)] = pixels
@@ -74,10 +98,13 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--size", choices=["100x75", "200x150", "400x300", "800x600"],
                         required=True, help="板上滤波分辨率, VGA 输出为 800x600")
+    parser.add_argument("--noise", type=int, default=0,
+                        help="每个 RGB332 通道叠加的时域噪声幅度(色阶), 0 表示不加")
+    parser.add_argument("--seed", type=int, default=1234, help="噪声随机种子")
     args = parser.parse_args()
     width, height = map(int, args.size.split("x"))
     try:
-        count = prepare(args.input.resolve(), args.image, width, height)
+        count = prepare(args.input.resolve(), args.image, width, height, args.noise, args.seed)
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"打包失败: {exc}\n")
     print(f"已写入 {count} 帧, {args.size}: {args.image}")
