@@ -368,18 +368,19 @@ static inline void dma_wait(void) {
 }
 
 // A 按行取连续的 kk 个字, 在 L0A 排成 kk*mt+r.
-static __attribute__((noinline)) void dma_load_a(const int8_t* a, int dst_word,
+// a_pa 是内存侧的物理地址(bounce 路径下指向 arena).
+static __attribute__((noinline)) void dma_load_a(uint32_t a_pa, int dst_word,
                                                   int rows, int kk, int stride, int mt) {
     uint32_t cnt = (uint32_t)(kk - 1) | ((uint32_t)(rows - 1) << 12);
     uint32_t sstr = 4u | ((uint32_t)stride << 16);
     uint32_t dstr = (uint32_t)(mt * 4) | (4u << 16);
-    dma_cfg((uint32_t)(uintptr_t)a, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
+    dma_cfg(a_pa, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
             NPU_DMA_CFG_TGT_A);
     dma_start();
 }
 
 // B 按行取连续的 jts 个字, 每 4 行在 L0B 成一个 4x4 权重块.
-static __attribute__((noinline)) void dma_cfg_b(const int8_t* b, int dst_word,
+static __attribute__((noinline)) void dma_cfg_b(uint32_t b_pa, int dst_word,
                                                  int stride, int kts, int jts, int jt) {
     uint32_t cnt = (uint32_t)(jts - 1) | (3u << 12) | ((uint32_t)(kts - 1) << 24);
     uint32_t sstr = 4u | ((uint32_t)stride << 16);
@@ -388,16 +389,16 @@ static __attribute__((noinline)) void dma_cfg_b(const int8_t* b, int dst_word,
         uint32_t sd2 = (uint32_t)(4 * stride) | ((uint32_t)(16 * jt) << 16);
         npu_write(NPU_REG_DMA_SD2, sd2);
     }
-    dma_cfg((uint32_t)(uintptr_t)b, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
+    dma_cfg(b_pa, (uint32_t)(dst_word * 4), cnt, sstr, dstr,
             NPU_DMA_CFG_TGT_B);
 }
 
 // C 按行写回, 相邻的 jj 块占连续 16B.
-static inline void dma_cfg_c(int32_t* c, int rows, int jts, int N) {
+static inline void dma_cfg_c(uint32_t c_pa, int rows, int jts, int N) {
     uint32_t cnt = (uint32_t)(jts - 1) | ((uint32_t)(rows - 1) << 12);
     uint32_t sstr = (uint32_t)(rows * 16) | (16u << 16);
     uint32_t dstr = 16u | ((uint32_t)(N * 4) << 16);
-    dma_cfg(0, (uint32_t)(uintptr_t)c, cnt, sstr, dstr,
+    dma_cfg(0, c_pa, cnt, sstr, dstr,
             NPU_DMA_CFG_DIR | NPU_DMA_CFG_TGT_C | NPU_DMA_CFG_ELEM16);
 }
 
@@ -407,8 +408,8 @@ static inline uint32_t group_cmd(int a, int b, int tiles, int acc) {
            ((uint32_t)(tiles - 1) << 25) | (acc ? NPU_GROUP_ACC : 0);
 }
 
-// 小面板直接填 L0, 计算期间配置 C 的回写.
-static inline npu_counts_t matmul_panel(const int8_t* A, const int8_t* B, int32_t* C,
+// 小面板直接填 L0, 计算期间配置 C 的回写. c_pa 是 C 的 DMA 物理地址.
+static inline npu_counts_t matmul_panel(const int8_t* A, const int8_t* B, uint32_t c_pa,
                                         int M, int N, int K) {
     const int jt = N >> 2;
     volatile uint32_t* a_port = (volatile uint32_t*)(uintptr_t)NPU_L0A_DATA(0);
@@ -431,7 +432,7 @@ static inline npu_counts_t matmul_panel(const int8_t* A, const int8_t* B, int32_
         aw += M;
         bw += N;
     }
-    dma_cfg_c(C, M, jt, N);
+    dma_cfg_c(c_pa, M, jt, N);
     npu_write(NPU_REG_DMA_CMD, NPU_DMA_START | NPU_DMA_WAIT_CORE);
     dma_wait();
     npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
@@ -442,8 +443,10 @@ static inline npu_counts_t matmul_panel(const int8_t* A, const int8_t* B, int32_
 }
 
 // 固定 mt/kt, 让 RV32I 热循环中的步长乘法在编译时展开.
-static inline __attribute__((always_inline)) npu_counts_t matmul_dma(const int8_t* A, const int8_t* B, int32_t* C,
-                                                                     int M, int N, int K, int mt, int kt) {
+// a_pa/b_pa/c_pa 是 DMA 实际访问的物理地址; bounce 路径下指向 arena.
+static inline __attribute__((always_inline)) npu_counts_t matmul_dma(
+    int M, int N, int K, int mt, int kt,
+    uint32_t a_pa, uint32_t b_pa, uint32_t c_pa) {
     const int jt = 8;
     int count = 0, busy = 0;
     for (int i = 0; i < M; i += mt) {
@@ -455,15 +458,15 @@ static inline __attribute__((always_inline)) npu_counts_t matmul_dma(const int8_
                 jts = jt;
             }
             int bank = 0;
-            const int8_t* b = B;
+            uint32_t b_cur = b_pa;
             for (int k = 0; k < K; k += kt * 4) {
                 int kts = (K - k) >> 2;
                 if (kts > kt) {
                     kts = kt;
                 }
                 // A 搬入空闲 bank 时先配置 B, 此时 core 仍可用另一个 bank.
-                dma_load_a(A + k, bank, mr, kts, K, mt);
-                dma_cfg_b(b + j, bank, N, kts, jts, jt);
+                dma_load_a(a_pa + k, bank, mr, kts, K, mt);
+                dma_cfg_b(b_cur + j, bank, N, kts, jts, jt);
                 dma_wait();
                 dma_start();
                 dma_wait();
@@ -473,18 +476,18 @@ static inline __attribute__((always_inline)) npu_counts_t matmul_dma(const int8_
                     cmd += (uint32_t)(jt * 4 << 8) + mt;
                     cmd = (cmd & ~NPU_GROUP_WAIT) | NPU_GROUP_ACC;
                 }
-                b += (4 * kts) * N;
+                b_cur += (4 * kts) * N;
                 bank = NPU_L0_BANK_WORDS - bank;
             }
-            dma_cfg_c(C + j, mr, jts, N);
+            dma_cfg_c(c_pa + j * 4, mr, jts, N);
             npu_write(NPU_REG_DMA_CMD, NPU_DMA_START | NPU_DMA_WAIT_CORE);
             dma_wait();
             int tiles = (K >> 2) * jts;
             count += tiles;
             busy += (mr + 13) * tiles;
         }
-        A += mr * K;
-        C += mr * N;
+        a_pa += mr * K;
+        c_pa += mr * N * 4;
     }
     npu_write(NPU_REG_DMA_STATUS, NPU_DMA_DONE);
     npu_clear_done();
@@ -495,6 +498,61 @@ static inline __attribute__((always_inline)) npu_counts_t matmul_dma(const int8_
 static inline int dma_in_sram(const void* p) {
     return ((uintptr_t)p & 0xff800000u) == 0x80000000u;
 }
+
+static inline void npu_dma_fence(void) {
+    __asm__ volatile("fence" ::: "memory");
+}
+
+// ============ DMA bounce buffer ============
+// DMA 没有 MMU, 只能访问物理地址. 当 A/B/C 不是恒等映射的物理 SRAM
+// 缓冲区时, 先把数据拷进物理连续的 arena, DMA 只访问 arena; 输出方向
+// 在 DMA 完成后再拷回. 这样不需要给用户缓冲区做 VA->PA 翻译.
+//
+// 默认不编入 bounce 代码, 保持裸机 fast path 的 I-cache 布局;
+// 分页场景用 -DNPU_DMA_BOUNCE 开启, 并调用 npu_dma_set_bounce(1).
+// -DNPU_DMA_FORCE_BOUNCE 会自动开启并强制走慢路径做测试.
+#if defined(NPU_DMA_FORCE_BOUNCE) && !defined(NPU_DMA_BOUNCE)
+#define NPU_DMA_BOUNCE
+#endif
+
+#ifdef NPU_DMA_BOUNCE
+#ifndef NPU_DMA_ARENA_SIZE
+#define NPU_DMA_ARENA_SIZE (64u * 1024u)
+#endif
+
+static uint8_t npu_dma_arena[3u * NPU_DMA_ARENA_SIZE]
+    __attribute__((aligned(16)));
+
+#define NPU_DMA_ARENA_A (npu_dma_arena)
+#define NPU_DMA_ARENA_B (npu_dma_arena + NPU_DMA_ARENA_SIZE)
+#define NPU_DMA_ARENA_C (npu_dma_arena + 2u * NPU_DMA_ARENA_SIZE)
+
+// arena 的物理基址. 默认 arena 位于恒等映射区; 平台可覆盖该宏.
+#ifndef NPU_DMA_ARENA_PA_BASE
+#define NPU_DMA_ARENA_PA_BASE ((uint32_t)(uintptr_t)npu_dma_arena)
+#endif
+
+static int npu_dma_bounce_all =
+#ifdef NPU_DMA_FORCE_BOUNCE
+    1;
+#else
+    0;
+#endif
+
+typedef struct {
+    uint32_t pa;      // DMA 使用的物理地址
+    uint32_t len;     // 字节数
+    void    *va;      // 用户缓冲区(输出方向拷回用)
+    uint8_t *arena;   // bounce 中转区
+    int      out;     // 0: mem->L0, 1: L0->mem
+    int      bounce;  // 1: 正在使用 arena
+} npu_dma_map_t;
+
+// 定义放在 npu_matmul_v4 之后, 避免冷代码把热路径挤出 I-cache.
+static int npu_dma_map(npu_dma_map_t *m, const void *va, uint32_t len,
+                       int out, uint8_t *arena);
+static void npu_dma_unmap(npu_dma_map_t *m);
+#endif // NPU_DMA_BOUNCE
 
 npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) {
@@ -507,26 +565,169 @@ npu_counts_t npu_matmul_v4(const int8_t* A, const int8_t* B, int32_t* C, int M, 
         }
         return (npu_counts_t){0, 0, 0};
     }
-    if (!dma_in_sram(A) || !dma_in_sram(B) || !dma_in_sram(C) || K > 65535 || N > 16383) {
-        return npu_matmul_v3(A, B, C, M, N, K); // DMA 访问物理 SRAM, 字节步长为 16 位
+    // DMA 字节步长只有 16 位; 超出的规模继续走 CPU MMIO 版.
+    if (K > 65535 || N > 16383) {
+        return npu_matmul_v3(A, B, C, M, N, K);
     }
-    __asm__ volatile("fence" ::: "memory");
-    if (N == 4 && K == 4 && M <= NPU_M_TILE_MAX) {
-        return matmul_panel(A, B, C, M, 4, 4);
-    }
-    if (M <= 8 && N <= 8 && K <= 8) {
-        return matmul_panel(A, B, C, M, N, K);
+#ifdef NPU_DMA_BOUNCE
+    // 小面板路径由 CPU 读 A/B, 只有 C 用 DMA.
+    int panel4 = (N == 4 && K == 4 && M <= NPU_M_TILE_MAX);
+    int panel8 = (M <= 8 && N <= 8 && K <= 8);
+    int panel = panel4 || panel8;
+    // 长度溢出时 v4 的 bounce 账算不对, 直接回退.
+    if ((uint32_t)M > 0xFFFFFFFFu / (uint32_t)K ||
+        (uint32_t)K > 0xFFFFFFFFu / (uint32_t)N ||
+        (uint32_t)M > 0xFFFFFFFFu / ((uint32_t)N * 4u)) {
+        return npu_matmul_v3(A, B, C, M, N, K);
     }
 
+    uint32_t c_len = (uint32_t)M * (uint32_t)N * 4u;
+    uint32_t a_pa = 0, b_pa = 0, c_pa = 0;
+    npu_dma_map_t ma = {0}, mb = {0}, mc = {0};
+    int direct = panel
+        ? (!npu_dma_bounce_all && dma_in_sram(C))
+        : (!npu_dma_bounce_all && dma_in_sram(A) && dma_in_sram(B) && dma_in_sram(C));
+
+    if (direct) {
+        // 原始 fast path: 不经过 map/unmap, 保持零拷贝.
+        a_pa = (uint32_t)(uintptr_t)A;
+        b_pa = (uint32_t)(uintptr_t)B;
+        c_pa = (uint32_t)(uintptr_t)C;
+        npu_dma_fence();
+    } else if (panel) {
+        if (npu_dma_map(&mc, C, c_len, 1, NPU_DMA_ARENA_C)) {
+            return npu_matmul_v3(A, B, C, M, N, K);
+        }
+        c_pa = mc.pa;
+    } else {
+        uint32_t a_len = (uint32_t)M * (uint32_t)K;
+        uint32_t b_len = (uint32_t)K * (uint32_t)N;
+        if (npu_dma_map(&ma, A, a_len, 0, NPU_DMA_ARENA_A) ||
+            npu_dma_map(&mb, B, b_len, 0, NPU_DMA_ARENA_B) ||
+            npu_dma_map(&mc, C, c_len, 1, NPU_DMA_ARENA_C)) {
+            // 失败时不要 unmap: 输出方向的 arena 还没被 DMA 写过.
+            return npu_matmul_v3(A, B, C, M, N, K);
+        }
+        a_pa = ma.pa;
+        b_pa = mb.pa;
+        c_pa = mc.pa;
+    }
+
+    npu_counts_t ret;
+    if (panel4) {
+        ret = matmul_panel(A, B, c_pa, M, 4, 4);
+    } else if (panel8) {
+        ret = matmul_panel(A, B, c_pa, M, N, K);
+    } else if (M > 32) {
+        ret = matmul_dma(M, N, K, 64, 1, a_pa, b_pa, c_pa);
+    } else if (K <= 16) {
+        // 单个 k 分块直接用满两个 bank.
+        ret = matmul_dma(M, N, K, 32, 4, a_pa, b_pa, c_pa);
+    } else {
+        ret = matmul_dma(M, N, K, 32, 2, a_pa, b_pa, c_pa);
+    }
+
+    if (!direct) {
+        npu_dma_unmap(&mc);
+        npu_dma_unmap(&mb);
+        npu_dma_unmap(&ma);
+    }
+    return ret;
+#else
+    // 默认版本: 只 DMA 恒等映射的物理 SRAM, 保持原 fast path 的代码布局.
+    if (!dma_in_sram(A) || !dma_in_sram(B) || !dma_in_sram(C)) {
+        return npu_matmul_v3(A, B, C, M, N, K);
+    }
+    npu_dma_fence();
+    uint32_t a_pa = (uint32_t)(uintptr_t)A;
+    uint32_t b_pa = (uint32_t)(uintptr_t)B;
+    uint32_t c_pa = (uint32_t)(uintptr_t)C;
+
+    if (N == 4 && K == 4 && M <= NPU_M_TILE_MAX) {
+        return matmul_panel(A, B, c_pa, M, 4, 4);
+    }
+    if (M <= 8 && N <= 8 && K <= 8) {
+        return matmul_panel(A, B, c_pa, M, N, K);
+    }
     if (M > 32) {
-        return matmul_dma(A, B, C, M, N, K, 64, 1);
+        return matmul_dma(M, N, K, 64, 1, a_pa, b_pa, c_pa);
     }
     if (K <= 16) {
         // 单个 k 分块直接用满两个 bank.
-        return matmul_dma(A, B, C, M, N, K, 32, 4);
+        return matmul_dma(M, N, K, 32, 4, a_pa, b_pa, c_pa);
     }
-    return matmul_dma(A, B, C, M, N, K, 32, 2);
+    return matmul_dma(M, N, K, 32, 2, a_pa, b_pa, c_pa);
+#endif
 }
+
+// ============ DMA bounce buffer 实现 ============
+// 放在 npu_matmul_v4 之后: 冷路径不挤占热循环的 I-cache.
+
+void npu_dma_set_bounce(int enable) {
+#ifdef NPU_DMA_BOUNCE
+    npu_dma_bounce_all = enable ? 1 : 0;
+#else
+    (void)enable;
+#endif
+}
+
+#ifdef NPU_DMA_BOUNCE
+static void npu_dma_copy(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t*)dst;
+    const uint8_t *s = (const uint8_t*)src;
+    // 4 字节对齐时按字拷贝; RISC-V 非对齐 load/store 会 trap.
+    while (n >= 4u && (((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
+        *(uint32_t*)d = *(const uint32_t*)s;
+        d += 4;
+        s += 4;
+        n -= 4u;
+    }
+    while (n != 0u) {
+        *d++ = *s++;
+        n--;
+    }
+}
+
+// 准备一次 DMA. 成功返回 0; 失败返回 -1, 调用方回退 v3.
+static int npu_dma_map(npu_dma_map_t *m, const void *va, uint32_t len,
+                       int out, uint8_t *arena) {
+    m->pa = 0;
+    m->len = len;
+    m->va = (void*)va;
+    m->arena = arena;
+    m->out = out;
+    m->bounce = 0;
+
+    if (!npu_dma_bounce_all && dma_in_sram(va)) {
+        m->pa = (uint32_t)(uintptr_t)va;
+        if (!out) {
+            npu_dma_fence();
+        }
+        return 0;
+    }
+
+    if (len > NPU_DMA_ARENA_SIZE) {
+        return -1;
+    }
+
+    m->bounce = 1;
+    m->pa = NPU_DMA_ARENA_PA_BASE + (uint32_t)(arena - npu_dma_arena);
+    if (!out) {
+        npu_dma_copy(arena, va, len);
+        npu_dma_fence();
+    }
+    return 0;
+}
+
+// 输出方向把 arena 的结果拷回用户缓冲区; 输入方向无操作.
+static void npu_dma_unmap(npu_dma_map_t *m) {
+    if (m->bounce && m->out) {
+        npu_dma_fence();
+        npu_dma_copy(m->va, m->arena, m->len);
+    }
+    m->bounce = 0;
+}
+#endif // NPU_DMA_BOUNCE
 
 // 软件对照
 void npu_matmul_sw(const int8_t* A, const int8_t* B, int32_t* C,
