@@ -1,4 +1,6 @@
 `default_nettype none
+// 保留完整 CPU。注释下一行即可恢复原 Cache 容量、NPU 和视频。
+`define COD68_EXAM_LITE
 
 module thinpad_top (
     input wire clk_50M,     // 50MHz 时钟输入
@@ -183,7 +185,11 @@ module thinpad_top (
     logic wb_inst_access_fault;
     logic wb_inst_idle;
 
+`ifdef COD68_EXAM_LITE
+    icache #(.INDEX_BITS(5)) u_icache (
+`else
     icache u_icache (
+`endif
         .clk(sys_clk),
         .rst(sys_rst),
         .satp_i(cpu_satp),
@@ -239,7 +245,11 @@ module thinpad_top (
     logic [31:0] npu_dma_snp_addr;
     logic [31:0] npu_dma_snp_data;
 
+`ifdef COD68_EXAM_LITE
+    dcache #(.INDEX_BITS(6)) u_dcache (
+`else
     dcache u_dcache (
+`endif
         .clk(sys_clk),
         .rst(sys_rst),
         .satp_i(cpu_satp),
@@ -576,7 +586,11 @@ module thinpad_top (
         .wbs3_sel_o(wbs3_sel_o),
         .wbs3_stb_o(wbs3_stb_o),
         .wbs3_ack_i(wbs3_ack_i),
+`ifdef COD68_EXAM_LITE
+        .wbs3_err_i(wbs3_cyc_o && wbs3_stb_o),
+`else
         .wbs3_err_i('0),
+`endif
         .wbs3_rty_i('0),
         .wbs3_cyc_o(wbs3_cyc_o),
 
@@ -608,7 +622,11 @@ module thinpad_top (
         .wbs5_sel_o(wbs5_sel_o),
         .wbs5_stb_o(wbs5_stb_o),
         .wbs5_ack_i(wbs5_ack_i),
+`ifdef COD68_EXAM_LITE
+        .wbs5_err_i(wbs5_cyc_o && wbs5_stb_o),
+`else
         .wbs5_err_i('0),
+`endif
         .wbs5_rty_i('0),
         .wbs5_cyc_o(wbs5_cyc_o)
     );
@@ -697,6 +715,19 @@ module thinpad_top (
         .uart_rxd_i(rxd)
     );
 
+`ifdef COD68_EXAM_LITE
+    // 不发起 DMA。对已移除的 MMIO 区域，由上方 MUX 返回访问错误。
+    assign npu_dma_cyc_o = 1'b0;
+    assign npu_dma_stb_o = 1'b0;
+    assign npu_dma_cti_o = '0;
+    assign npu_dma_rd_next_o = 1'b0;
+    assign npu_dma_we_o = 1'b0;
+    assign npu_dma_adr_o = '0;
+    assign npu_dma_wdata_o = '0;
+    assign npu_dma_sel_o = '0;
+    assign wbs3_ack_i = 1'b0;
+    assign wbs3_dat_i = '0;
+`else
     // NPU模块
     npu_top u_npu (
         .clk_i  (sys_clk),
@@ -727,6 +758,7 @@ module thinpad_top (
         .dma_dat_i(npu_dma_rdata_i)
     );
 
+`endif
     clint u_clint (
         .clk_i(sys_clk),
         .rst_i(sys_rst),
@@ -743,6 +775,24 @@ module thinpad_top (
         .timer_irq_o(timer_irq)
     );
 
+`ifdef COD68_EXAM_LITE
+    assign video_dma_cyc_o = 1'b0;
+    assign video_dma_stb_o = 1'b0;
+    assign video_dma_cti_o = '0;
+    assign video_dma_we_o = 1'b0;
+    assign video_dma_adr_o = '0;
+    assign video_dma_wdata_o = '0;
+    assign video_dma_sel_o = '0;
+    assign wbs5_ack_i = 1'b0;
+    assign wbs5_dat_i = '0;
+    assign video_red = '0;
+    assign video_green = '0;
+    assign video_blue = '0;
+    assign video_hsync = 1'b1;
+    assign video_vsync = 1'b1;
+    assign video_de = 1'b0;
+    assign video_clk = 1'b0;
+`else
     // 视频显示
     video_top u_video (
         .clk(sys_clk),
@@ -776,6 +826,7 @@ module thinpad_top (
         .video_clk(video_clk)
     );
 
+`endif
     /* =========== lab4 Slaves end =========== */
 
     // The direct UART is used; keep the CPLD UART disconnected from the
@@ -808,3 +859,5 @@ module thinpad_top (
     assign dm9k_cs_n     = 1'b1;
     assign dm9k_pwrst_n  = 1'b1;
 endmodule
+
+`undef COD68_EXAM_LITE
