@@ -32,6 +32,7 @@ module cpu_top (
     input logic external_irq,
     input logic sb_empty,
     output logic cpu_step_o,
+    output logic mem_step_o, // dcache 用: 非对齐多拍的中间拍也要步进一次
     input logic icache_idle
 );
     // 流水线寄存器
@@ -96,6 +97,11 @@ module cpu_top (
         logic is_sfence_vma;
         logic is_fence_i;
         logic is_fence;
+        // demo 控制
+        logic is_comb;
+        logic is_muldiv;
+        logic is_unaligned;
+        logic state_we;
         logic exc_valid;
         logic [4:0] exc_cause;
 
@@ -132,6 +138,8 @@ module cpu_top (
         logic is_sfence_vma;
         logic is_fence_i;
         logic is_fence;
+        logic is_unaligned;
+        logic state_we;
         logic exc_valid;
         logic [4:0] exc_cause;
     } ex_mem_t;
@@ -182,7 +190,8 @@ module cpu_top (
     logic fence_pending;
     logic sfence_taken;
 
-    assign cpu_step_o = !global_stall;
+    assign cpu_step_o = !pipe_stall;
+    assign mem_step_o = !(global_stall || md_hold);
     assign global_stall = (inst_req && !inst_ready) || (mem_req && !mem_ready)
         // fence.i 等 store buffer 排空, 并且 I-cache 没有在途取指
         || (fence_i_pending && !(sb_empty && icache_idle))
@@ -225,7 +234,7 @@ module cpu_top (
     always_ff @(posedge clk) begin
         if (rst) begin
             pc <= 32'h8000_0000;
-        end else if (global_stall || pc_stall) begin
+        end else if (global_stall || pc_stall || md_hold || mem_multi_hold) begin
             pc <= pc;
         end else begin
             pc <= pc_next;
@@ -267,6 +276,7 @@ module cpu_top (
     logic illegal;
     logic id_exc_valid;
     logic [4:0] id_exc_cause;
+    logic is_comb, is_muldiv, is_unaligned, state_we, use_acc;
 
     // inst decode
     inst_decoder u_inst_decoder (
@@ -311,6 +321,11 @@ module cpu_top (
         .is_sfence_vma(is_sfence_vma),
         .is_fence_i(is_fence_i),
         .is_fence(is_fence),
+        .is_comb(is_comb),
+        .is_muldiv(is_muldiv),
+        .is_unaligned(is_unaligned),
+        .state_we(state_we),
+        .use_acc(use_acc),
         .illegal(illegal)
     );
 
@@ -336,10 +351,13 @@ module cpu_top (
 
     // stall
     logic load_use_hazard;
+    logic state_hazard;
     assign load_use_hazard = (id_ex.mem_req && !id_ex.mem_we && id_ex.rf_w_en)
         && (id_ex.rd != 5'b0)
         && ((use_rs1 && (id_ex.rd == rs1)) || (use_rs2 && (id_ex.rd == rs2)));
-    assign pc_stall = load_use_hazard && !mem_redirect_taken;
+    // SACC 写隐式状态, 普通前递看不见; 像 load-use 一样插一拍气泡
+    assign state_hazard = id_ex.state_we && use_acc && if_id.valid;
+    assign pc_stall = (load_use_hazard || state_hazard) && !mem_redirect_taken;
     assign if_id_stall = pc_stall;
 
     // 异常处理
@@ -383,6 +401,10 @@ module cpu_top (
         id_ex_next.exc_cause = id_exc_cause;
         id_ex_next.pred_taken = if_id.pred_taken;
         id_ex_next.pred_target = if_id.pred_target;
+        id_ex_next.is_comb = is_comb;
+        id_ex_next.is_muldiv = is_muldiv;
+        id_ex_next.is_unaligned = is_unaligned;
+        id_ex_next.state_we = state_we;
     end
 
     // 3. EX 阶段
@@ -407,6 +429,15 @@ module cpu_top (
     logic [4:0] ex_exc_cause;
     logic jump_misalign;
     logic mem_misalign;
+
+    // demo 信号
+    logic [31:0] alu_result, comb_result, state_sum, md_result, ex_result;
+    logic [31:0] acc_state;
+    logic md_busy, md_done, md_start, md_consume, md_flush;
+    logic ex_md_active, md_hold, pipe_stall;
+    logic mem_fault_now, u_active, u_last_beat, u_finish, mem_multi_hold;
+    logic [31:0] u_bus_addr, u_bus_wdata, u_load_data;
+    logic [3:0] u_bus_sel;
 
     // alu
     // forwarding
@@ -448,8 +479,55 @@ module cpu_top (
         .a(alu_a),
         .b(alu_b),
         .op(id_ex.alu_op),
-        .result(ex_mem_next.alu_result)
+        .result(alu_result)
     );
+
+    // (1) 纯组合单元
+    comb_unit u_comb_unit (
+        .a(rf_rdata1_with_forwarding_considered),
+        .b(rf_rdata2_with_forwarding_considered),
+        .op(id_ex.inst[14:12]),
+        .result(comb_result)
+    );
+
+    // (2) 多周期乘除: 运行时整条流水线冻结 (md_hold), done 拍结果进 ex_mem
+    assign ex_md_active = id_ex.is_muldiv && !id_ex.exc_valid;
+    assign md_start = ex_md_active && !md_busy && !redirect_mispredict
+        && !global_stall && !mem_redirect_taken;
+    assign md_consume = ex_md_active && md_done
+        && !global_stall && !mem_multi_hold && !mem_redirect_taken;
+    assign md_flush = mem_redirect_taken || (id_ex.is_muldiv && id_ex.exc_valid);
+    assign md_hold = ex_md_active && !md_done && !redirect_mispredict
+        && !mem_redirect_taken;
+
+    multi_cycle_unit u_multi_cycle (
+        .clk(clk),
+        .rst(rst),
+        .start(md_start),
+        .flush(md_flush),
+        .consume(md_consume),
+        .op(id_ex.inst[14:12]),
+        .a(rf_rdata1_with_forwarding_considered),
+        .b(rf_rdata2_with_forwarding_considered),
+        .busy(md_busy),
+        .done(md_done),
+        .result(md_result)
+    );
+
+    // (3) 隐式状态: EX 读 acc_state, MEM 提交; state_sum 走 alu_result 通道
+    assign state_sum = acc_state + rf_rdata1_with_forwarding_considered;
+
+    // 各 demo 结果都复用 alu_result / wb_sel=1, 所以前递和 WB 不用改
+    always_comb begin
+        if (id_ex.is_comb)
+            ex_result = comb_result;
+        else if (id_ex.state_we)
+            ex_result = state_sum;
+        else if (id_ex.is_muldiv && md_done)
+            ex_result = md_result;
+        else
+            ex_result = alu_result;
+    end
 
     // br
     branch_comp u_branch_comp (
@@ -483,7 +561,7 @@ module cpu_top (
 
     // 异常处理
     assign jump_misalign = redirect_cond && redirect_target[1];
-    assign mem_misalign = id_ex.mem_req && (
+    assign mem_misalign = id_ex.mem_req && !id_ex.is_unaligned && (
         ((id_ex.mem_sel == 4'b1111) && (ex_mem_next.alu_result[1:0] != 2'b00)) ||
         ((id_ex.mem_sel == 4'b0011) && ex_mem_next.alu_result[0]));
     always_comb begin
@@ -507,11 +585,12 @@ module cpu_top (
         && !id_ex.exc_valid
         && !mem_redirect_taken
         && !jump_misalign
-        && !global_stall; // 避免同一条指令被重复训练
+        && !pipe_stall; // 避免同一条指令被重复训练
 
     // flush; 预测正确时不冲刷
     assign if_id_flush = redirect_mispredict || mem_redirect_taken;
-    assign id_ex_flush = redirect_mispredict || load_use_hazard || mem_redirect_taken;
+    assign id_ex_flush = redirect_mispredict || load_use_hazard || state_hazard
+        || mem_redirect_taken;
     assign ex_mem_flush = mem_redirect_taken;
 
     // 分支预测器
@@ -529,6 +608,9 @@ module cpu_top (
 
     // 传递
     always_comb begin
+        ex_mem_next.alu_result = ex_result;
+        ex_mem_next.is_unaligned = id_ex.is_unaligned;
+        ex_mem_next.state_we = id_ex.state_we;
         ex_mem_next.rf_rdata2 = rf_rdata2_with_forwarding_considered;
         ex_mem_next.mem_req = id_ex.mem_req;
         ex_mem_next.mem_we = id_ex.mem_we;
@@ -573,23 +655,52 @@ module cpu_top (
     logic [31:0] mret_target;
 
     assign mem_req = ex_mem.mem_req && !ex_mem.exc_valid;
+
+    // (4) 非对齐访存状态机
+    assign mem_fault_now = mem_page_fault || mem_access_fault;
+    assign u_active = ex_mem.is_unaligned && ex_mem.mem_req && !ex_mem.exc_valid;
+    assign u_finish = u_active && mem_ready && (u_last_beat || mem_fault_now);
+    assign mem_multi_hold = u_active && !u_finish;
+    assign pipe_stall = global_stall || md_hold || mem_multi_hold;
+
+    unaligned_mem u_unaligned_mem (
+        .clk(clk),
+        .rst(rst),
+        .active(u_active),
+        .enable(!(global_stall || md_hold)),
+        .we(ex_mem.mem_we),
+        .addr(ex_mem.alu_result),
+        .wdata(ex_mem.rf_rdata2),
+        .mem_ready(mem_ready),
+        .mem_rdata(mem_rdata),
+        .mem_fault(mem_fault_now),
+        .last_beat(u_last_beat),
+        .bus_addr(u_bus_addr),
+        .bus_wdata(u_bus_wdata),
+        .bus_sel(u_bus_sel),
+        .load_data(u_load_data)
+    );
+
     // LW/SW 4 字节对齐, LH/LHU/SH 2 字节对齐, LB/SB 允许非对齐
-    assign mem_addr = (ex_mem.mem_sel == 4'b1111)
-        ? {ex_mem.alu_result[31:2], 2'b00}
-        : (ex_mem.mem_sel == 4'b0011)
-        ? {ex_mem.alu_result[31:1], 1'b0}
-        : ex_mem.alu_result;
-    assign mem_wdata = (ex_mem.mem_sel == 4'b0001)
-        ? (ex_mem.rf_rdata2 << (8 * ex_mem.alu_result[1:0]))
-        : (ex_mem.mem_sel == 4'b0011)
-        ? (ex_mem.rf_rdata2 << (16 * ex_mem.alu_result[1]))
-        : ex_mem.rf_rdata2;
+    assign mem_addr = ex_mem.is_unaligned ? u_bus_addr : (
+        (ex_mem.mem_sel == 4'b1111)
+            ? {ex_mem.alu_result[31:2], 2'b00}
+            : (ex_mem.mem_sel == 4'b0011)
+            ? {ex_mem.alu_result[31:1], 1'b0}
+            : ex_mem.alu_result);
+    assign mem_wdata = ex_mem.is_unaligned ? u_bus_wdata : (
+        (ex_mem.mem_sel == 4'b0001)
+            ? (ex_mem.rf_rdata2 << (8 * ex_mem.alu_result[1:0]))
+            : (ex_mem.mem_sel == 4'b0011)
+            ? (ex_mem.rf_rdata2 << (16 * ex_mem.alu_result[1]))
+            : ex_mem.rf_rdata2);
     assign mem_we = ex_mem.mem_we;
-    assign mem_sel = (ex_mem.mem_sel == 4'b0001)
-        ? (4'b0001 << ex_mem.alu_result[1:0])
-        : (ex_mem.mem_sel == 4'b0011)
-        ? (4'b0011 << (2 * ex_mem.alu_result[1]))
-        : ex_mem.mem_sel;
+    assign mem_sel = ex_mem.is_unaligned ? u_bus_sel : (
+        (ex_mem.mem_sel == 4'b0001)
+            ? (4'b0001 << ex_mem.alu_result[1:0])
+            : (ex_mem.mem_sel == 4'b0011)
+            ? (4'b0011 << (2 * ex_mem.alu_result[1]))
+            : ex_mem.mem_sel);
 
     // wb_sel: 0 -> mem_rdata (LB/LH 符号扩展、LBU/LHU 零扩展 / LW 整字);
     // 1 -> alu_result; 2 -> pc + 4; 3 -> csr_rdata
@@ -620,7 +731,7 @@ module cpu_top (
     end
 
     assign mem_wb_next.wb_data = (ex_mem.wb_sel == 2'b00) ?
-        mem_rdata_with_alignment_considered :
+        (ex_mem.is_unaligned ? u_load_data : mem_rdata_with_alignment_considered) :
         (ex_mem.wb_sel == 2'b01) ? ex_mem.alu_result :
         (ex_mem.wb_sel == 2'b10) ? ex_mem.pc_plus_4 : csr_rdata;
 
@@ -654,7 +765,8 @@ module cpu_top (
             EXC_LOAD_ACCESS,
             EXC_STORE_ACCESS,
             EXC_LOAD_PAGE,
-            EXC_STORE_PAGE: mem_exc_tval = ex_mem.alu_result;
+            EXC_STORE_PAGE: mem_exc_tval = ex_mem.is_unaligned
+                ? u_bus_addr : ex_mem.alu_result;
             default: mem_exc_tval = 32'b0;
         endcase
     end
@@ -714,6 +826,15 @@ module cpu_top (
         mem_wb_next.rf_w_en = ex_mem.rf_w_en && !trap_taken;
     end
 
+    // (3) 状态寄存器: 只在 ex_mem 真正退休且无异常时写
+    state_unit u_state_unit (
+        .clk(clk),
+        .rst(rst),
+        .we(ex_mem.state_we && !mem_exc_valid && !pipe_stall),
+        .wdata(ex_mem.alu_result),
+        .q(acc_state)
+    );
+
     // 状态更新
     // nop: addi x0, x0, 0
     // verilog_lint: waive-start parameter-name-style
@@ -729,11 +850,17 @@ module cpu_top (
             id_ex <= '0;
             ex_mem <= '0;
             mem_wb <= '0;
-        end else if (global_stall) begin
+        end else if (global_stall || md_hold) begin
             if_id <= if_id;
             id_ex <= id_ex;
             ex_mem <= ex_mem;
             mem_wb <= mem_wb;
+        end else if (mem_multi_hold) begin
+            // 非对齐中间拍: 冻结上游和 ex_mem, 不提交半成品
+            if_id <= if_id;
+            id_ex <= id_ex;
+            ex_mem <= ex_mem;
+            mem_wb <= '0;
         end else begin
             if (if_id_flush) begin
                 if_id <= IF_ID_NOP; // flush

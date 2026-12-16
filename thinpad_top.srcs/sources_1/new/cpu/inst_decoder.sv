@@ -49,6 +49,10 @@ module inst_decoder(
             5'b11011:
                 imm_type = IMM_J;
 
+            // custom-3: funct3[1]=1 是 UST.W (S 型), 否则 ULD.W (I 型)
+            5'b11110:
+                imm_type = funct3[1] ? IMM_S : IMM_I;
+
             default:
                 imm_type = IMM_X;
         endcase

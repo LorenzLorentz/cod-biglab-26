@@ -29,6 +29,13 @@ module sig_gen(
     output logic is_sfence_vma,
     output logic is_fence_i,
     output logic is_fence,
+
+    // demo 控制信号
+    output logic is_comb, // comb_unit
+    output logic is_muldiv, // multi_cycle_unit
+    output logic is_unaligned, // unaligned_mem
+    output logic state_we, // state_unit 写
+    output logic use_acc, // 当前 ID 指令读状态 (hazard 用)
     output logic illegal
 );
     always_comb begin
@@ -56,6 +63,11 @@ module sig_gen(
         is_sfence_vma = 0;
         is_fence_i = 0;
         is_fence = 0;
+        is_comb = 0;
+        is_muldiv = 0;
+        is_unaligned = 0;
+        state_we = 0;
+        use_acc = 0;
         illegal = 0;
 
         case (opcode[6:2])
@@ -80,6 +92,17 @@ module sig_gen(
                     {7'b0100000, 3'b101}: alu_op = 4'd9; // SRA
                     {7'b0100000, 3'b111}: alu_op = 4'd12; // ANDN
                     {7'b0100000, 3'b100}: alu_op = 4'd13; // XNOR
+
+                    // RV32M: funct7=0000001, 结果复用 alu_result 通道
+                    {7'b0000001, 3'b000},
+                    {7'b0000001, 3'b001},
+                    {7'b0000001, 3'b010},
+                    {7'b0000001, 3'b011},
+                    {7'b0000001, 3'b100},
+                    {7'b0000001, 3'b101},
+                    {7'b0000001, 3'b110},
+                    {7'b0000001, 3'b111}: is_muldiv = 1;
+
                     default: begin // 不认识的编码不写寄存器
                         rf_w_en = 0;
                         illegal = 1;
@@ -262,6 +285,59 @@ module sig_gen(
                         wb_sel = 3;
                     end
                 endcase
+            end
+
+            // comb_unit (custom-0): 8 个 funct3 全合法, POPCNT/BITREV 不读 rs2
+            5'b00010: begin
+                alu_a_sel = 0;
+                alu_b_sel = 0;
+                use_rs1 = 1;
+                use_rs2 = (funct3 != 3'd6) && (funct3 != 3'd7);
+                rf_w_en = 1;
+                wb_sel = 1; // 结果复用 alu_result, 不改 WB/前递
+                is_comb = 1;
+            end
+
+            // state_unit (custom-2): SACC rd, rs1; acc <= acc + rs1; rd <= acc
+            // rd=x0 时也要写状态, 所以 state_we 不能依赖 rd
+            5'b10110: begin
+                if (funct3 == 3'b000) begin
+                    alu_a_sel = 0;
+                    alu_b_sel = 0;
+                    use_rs1 = 1;
+                    rf_w_en = 1;
+                    wb_sel = 1;
+                    state_we = 1;
+                    use_acc = 1;
+                end else begin
+                    illegal = 1;
+                end
+            end
+
+            // unaligned_mem (custom-3): funct3 000 ULD.W, 010 UST.W
+            5'b11110: begin
+                alu_a_sel = 0;
+                alu_b_sel = 1;
+                alu_op = 4'd0;
+                use_rs1 = 1;
+                mem_req = 1;
+                mem_sel = 4'b1111; // 占位, MEM 段用 unaligned_mem 的输出覆盖
+                is_unaligned = 1;
+                if (funct3 == 3'b000) begin
+                    use_rs2 = 0;
+                    mem_we = 0;
+                    rf_w_en = 1;
+                    wb_sel = 0;
+                end else if (funct3 == 3'b010) begin
+                    use_rs2 = 1;
+                    mem_we = 1;
+                    rf_w_en = 0;
+                end else begin
+                    mem_req = 0;
+                    mem_we = 0;
+                    is_unaligned = 0;
+                    illegal = 1;
+                end
             end
 
             default:

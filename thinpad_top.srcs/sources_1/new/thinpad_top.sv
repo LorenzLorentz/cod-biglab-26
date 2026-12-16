@@ -137,6 +137,7 @@ module thinpad_top (
     logic cpu_sb_empty;
     logic cpu_icache_busy;
     logic cpu_step;
+    logic cpu_mem_step;
 
     logic timer_irq;
     logic uart_rx_irq;
@@ -170,6 +171,7 @@ module thinpad_top (
         .external_irq(uart_rx_irq),
         .sb_empty(cpu_sb_empty),
         .cpu_step_o(cpu_step),
+        .mem_step_o(cpu_mem_step),
         .icache_idle(!cpu_icache_busy)
     );
 
@@ -256,7 +258,7 @@ module thinpad_top (
         .probe_valid_i(mem_probe_valid),
         .probe_paddr_i(mem_probe_paddr),
         .result_paddr_i(mem_result_paddr),
-        .cpu_step_i(cpu_step),
+        .cpu_step_i(cpu_mem_step),
         .req_i(cpu_mem_req),
         .we_i(cpu_mem_we),
         .sel_i(cpu_mem_sel),
