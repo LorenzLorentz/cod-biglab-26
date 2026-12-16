@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""第 68 组新指令自测。与 regression.py 放在一起，运行 python3 newinst.py。"""
+"""第 68 组新指令自测。标准题直接运行 python3 newinst.py XORI，自填题省略指令名。"""
 
 # ===== 题目区。改编码和下面的运算即可。原版没有 XORI，直接测它会报非法指令 =====
 ENCODING = ("I", 0x13, 0b100)       # XORI，类型 / opcode / funct3
@@ -23,7 +23,7 @@ def calc(a, b):
 # STATE ("STATE", 0x5b, 0, 0)    def calc(a, b, state): return state + a
 # UL   ("UL",  0x7b, 0, 4)       return a                    # ULD.W，允许跨字
 # US   ("US",  0x7b, 2, 4)       return a                    # UST.W，允许跨字
-# 现有 19 条指令可用 python3 newinst.py --preset all --mode both，无需改题目区。
+# 标准指令直接用 python3 newinst.py XORI，查询名称用 --list。原有 19 条用 --preset all。
 # 寄存器按无符号读。带符号比较用 s32(a) < s32(b)。寄存器移位用 a << (b & 31)。
 # L 的 a 是无符号子字，S 的 a 是 rs2，均以 b 为寻址偏移。U 的 EXTRA 填 (0, imm20)。
 # 可选。追加指定输入对，例如 [(17, 25), (17, -1)]。ONE 的 b 填 0。
@@ -32,6 +32,7 @@ EXTRA = []
 # ===== 以下是生成器和仿真入口 =====
 import argparse
 import csv
+import difflib
 import random
 import re
 import struct
@@ -112,7 +113,7 @@ def remu32(a, b):
 
 
 # 对应 exam 的组合、乘除、累加和非对齐访存单元。由调用方统一截取低 32 位。
-PRESETS = {
+TEAM_PRESETS = {
     "rotl":   (("R",   0x0b, 0, 0), rol),
     "rotr":   (("R",   0x0b, 1, 0), ror),
     "min":    (("R",   0x0b, 2, 0), lambda a, b: min(s32(a), s32(b))),
@@ -140,8 +141,206 @@ GROUPS = {
     "muldiv": ("mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu"),
     "state": ("sacc",),
     "unaligned": ("uld.w", "ust.w"),
-    "all": tuple(PRESETS),
+    "all": tuple(TEAM_PRESETS),
 }
+
+
+def orc_b(a):
+    return sum(255 << i for i in range(0, 32, 8) if (a >> i) & 255)
+
+
+def brev8(a):
+    return sum(((a >> i) & 1) << (i ^ 7) for i in range(32))
+
+
+def zip32(a):
+    return sum(((a >> i) & 1) << (2 * (i % 16) + i // 16) for i in range(32))
+
+
+def unzip32(a):
+    return sum(((a >> i) & 1) << (i // 2 + 16 * (i % 2)) for i in range(32))
+
+
+def clprod(a, b):
+    """无进位乘法，先保留整个乘积，再按指令选择有效位。"""
+    product = 0
+    for i in range(32):
+        if (b >> i) & 1:
+            product ^= a << i
+    return product
+
+
+def xperm(a, b, width):
+    # 索引越界时右移后的值为零。
+    mask = (1 << width) - 1
+    result = 0
+    for pos in range(0, 32, width):
+        index = (b >> pos) & mask
+        result |= ((a >> (index * width)) & mask) << pos
+    return result
+
+
+# 对照《回归测试速查表》的 RV32 固定字段。预设自带参考函数，运行时无需读文档。
+STANDARD_PRESETS = {
+    # RV32I 寄存器和立即数
+    "add":       (("R", 0x33, 0, 0x00),     lambda a, b: a + b),
+    "sub":       (("R", 0x33, 0, 0x20),     lambda a, b: a - b),
+    "sll":       (("R", 0x33, 1, 0x00),     lambda a, b: a << (b & 31)),
+    "slt":       (("R", 0x33, 2, 0x00),     lambda a, b: int(s32(a) < s32(b))),
+    "sltu":      (("R", 0x33, 3, 0x00),     lambda a, b: int(a < b)),
+    "xor":       (("R", 0x33, 4, 0x00),     lambda a, b: a ^ b),
+    "srl":       (("R", 0x33, 5, 0x00),     lambda a, b: a >> (b & 31)),
+    "sra":       (("R", 0x33, 5, 0x20),     lambda a, b: s32(a) >> (b & 31)),
+    "or":        (("R", 0x33, 6, 0x00),     lambda a, b: a | b),
+    "and":       (("R", 0x33, 7, 0x00),     lambda a, b: a & b),
+    "addi":      (("I", 0x13, 0),           lambda a, b: a + b),
+    "slti":      (("I", 0x13, 2),           lambda a, b: int(s32(a) < b)),
+    "sltiu":     (("I", 0x13, 3),           lambda a, b: int(a < u32(b))),
+    "xori":      (("I", 0x13, 4),           lambda a, b: a ^ b),
+    "ori":       (("I", 0x13, 6),           lambda a, b: a | b),
+    "andi":      (("I", 0x13, 7),           lambda a, b: a & b),
+    "slli":      (("I5", 0x13, 1, 0x00),    lambda a, b: a << b),
+    "srli":      (("I5", 0x13, 5, 0x00),    lambda a, b: a >> b),
+    "srai":      (("I5", 0x13, 5, 0x20),    lambda a, b: s32(a) >> b),
+    "lui":       (("U", 0x37),              lambda a, b: b),
+    "auipc":     (("U", 0x17),              lambda a, b: a + b),
+    # RV32I 分支和访存
+    "beq":       (("B", 0x63, 0),           lambda a, b: a == b),
+    "bne":       (("B", 0x63, 1),           lambda a, b: a != b),
+    "blt":       (("B", 0x63, 4),           lambda a, b: s32(a) < s32(b)),
+    "bge":       (("B", 0x63, 5),           lambda a, b: s32(a) >= s32(b)),
+    "bltu":      (("B", 0x63, 6),           lambda a, b: a < b),
+    "bgeu":      (("B", 0x63, 7),           lambda a, b: a >= b),
+    "lb":        (("L", 0x03, 0, 1),        lambda a, b: sext(a, 8)),
+    "lh":        (("L", 0x03, 1, 2),        lambda a, b: sext(a, 16)),
+    "lw":        (("L", 0x03, 2, 4),        lambda a, b: a),
+    "lbu":       (("L", 0x03, 4, 1),        lambda a, b: a),
+    "lhu":       (("L", 0x03, 5, 2),        lambda a, b: a),
+    "sb":        (("S", 0x23, 0, 1),        lambda a, b: a),
+    "sh":        (("S", 0x23, 1, 2),        lambda a, b: a),
+    "sw":        (("S", 0x23, 2, 4),        lambda a, b: a),
+    # Zba、Zbb
+    "sh1add":    (("R", 0x33, 2, 0x10),     lambda a, b: (a << 1) + b),
+    "sh2add":    (("R", 0x33, 4, 0x10),     lambda a, b: (a << 2) + b),
+    "sh3add":    (("R", 0x33, 6, 0x10),     lambda a, b: (a << 3) + b),
+    "andn":      (("R", 0x33, 7, 0x20),     lambda a, b: a & ~b),
+    "orn":       (("R", 0x33, 6, 0x20),     lambda a, b: a | ~b),
+    "xnor":      (("R", 0x33, 4, 0x20),     lambda a, b: ~(a ^ b)),
+    "clz":       (("ONE", 0x13, 1, 0x600),  lambda a, b: clz(a)),
+    "ctz":       (("ONE", 0x13, 1, 0x601),  lambda a, b: ctz(a)),
+    "cpop":      (("ONE", 0x13, 1, 0x602),  TEAM_PRESETS["popcnt"][1]),
+    "max":       (("R", 0x33, 6, 0x05),     TEAM_PRESETS["max"][1]),
+    "maxu":      (("R", 0x33, 7, 0x05),     TEAM_PRESETS["maxu"][1]),
+    "min":       (("R", 0x33, 4, 0x05),     TEAM_PRESETS["min"][1]),
+    "minu":      (("R", 0x33, 5, 0x05),     TEAM_PRESETS["minu"][1]),
+    "sext.b":    (("ONE", 0x13, 1, 0x604),  lambda a, b: sext(a, 8)),
+    "sext.h":    (("ONE", 0x13, 1, 0x605),  lambda a, b: sext(a, 16)),
+    "zext.h":    (("ONE", 0x33, 4, 0x080),  lambda a, b: a & 0xffff),
+    "rol":       (("R", 0x33, 1, 0x30),     TEAM_PRESETS["rotl"][1]),
+    "ror":       (("R", 0x33, 5, 0x30),     TEAM_PRESETS["rotr"][1]),
+    "rori":      (("I5", 0x13, 5, 0x30),    ror),
+    "orc.b":     (("ONE", 0x13, 5, 0x287),  lambda a, b: orc_b(a)),
+    "rev8":      (("ONE", 0x13, 5, 0x698),  lambda a, b: int.from_bytes(a.to_bytes(4, 'little'), 'big')),
+    # Zbc、Zbs、Zicond
+    "clmul":     (("R", 0x33, 1, 0x05),     lambda a, b: clprod(a, b)),
+    "clmulh":    (("R", 0x33, 3, 0x05),     lambda a, b: clprod(a, b) >> 32),
+    "clmulr":    (("R", 0x33, 2, 0x05),     lambda a, b: clprod(a, b) >> 31),
+    "bclr":      (("R", 0x33, 1, 0x24),     lambda a, b: a & ~(1 << (b & 31))),
+    "bclri":     (("I5", 0x13, 1, 0x24),    lambda a, b: a & ~(1 << b)),
+    "bext":      (("R", 0x33, 5, 0x24),     lambda a, b: (a >> (b & 31)) & 1),
+    "bexti":     (("I5", 0x13, 5, 0x24),    lambda a, b: (a >> b) & 1),
+    "binv":      (("R", 0x33, 1, 0x34),     lambda a, b: a ^ (1 << (b & 31))),
+    "binvi":     (("I5", 0x13, 1, 0x34),    lambda a, b: a ^ (1 << b)),
+    "bset":      (("R", 0x33, 1, 0x14),     lambda a, b: a | (1 << (b & 31))),
+    "bseti":     (("I5", 0x13, 1, 0x14),    lambda a, b: a | (1 << b)),
+    "czero.eqz": (("R", 0x33, 5, 0x07),     lambda a, b: 0 if b == 0 else a),
+    "czero.nez": (("R", 0x33, 7, 0x07),     lambda a, b: 0 if b != 0 else a),
+    # Zbkb、Zbkx
+    "pack":      (("R", 0x33, 4, 0x04),     lambda a, b: (a & 65535) | (b << 16)),
+    "packh":     (("R", 0x33, 7, 0x04),     lambda a, b: (a & 255) | ((b & 255) << 8)),
+    "brev8":     (("ONE", 0x13, 5, 0x687),  lambda a, b: brev8(a)),
+    "zip":       (("ONE", 0x13, 1, 0x08f),  lambda a, b: zip32(a)),
+    "unzip":     (("ONE", 0x13, 5, 0x08f),  lambda a, b: unzip32(a)),
+    "xperm4":    (("R", 0x33, 2, 0x14),     lambda a, b: xperm(a, b, 4)),
+    "xperm8":    (("R", 0x33, 4, 0x14),     lambda a, b: xperm(a, b, 8)),
+    # RV32M 的 8 条指令与原有预设完全相同。
+    **{name: TEAM_PRESETS[name] for name in GROUPS["muldiv"]},
+}
+
+
+# 四对指令语义相同但编码不同。保留老命令和输出目录，标准版另存，防止彼此覆盖。
+AMBIGUOUS = {"min", "minu", "max", "maxu"}
+
+
+def standard_key(name):
+    return "std." + name if name in AMBIGUOUS else name
+
+
+PRESETS = {**TEAM_PRESETS, **{standard_key(k): v for k, v in STANDARD_PRESETS.items()}}
+GROUPS["standard"] = tuple(standard_key(k) for k in STANDARD_PRESETS)
+
+
+def list_presets():
+    print(f"标准 RV32 预设（{len(STANDARD_PRESETS)} 条）  例：python3 newinst.py XORI --all")
+    for kind in ("R", "I", "I5", "ONE", "U", "B", "L", "S", "M"):
+        names = sorted(name.upper() for name, (enc, _) in STANDARD_PRESETS.items() if enc[0] == kind)
+        for i in range(0, len(names), 10):
+            print(f"  {kind if not i else '':8}  {' '.join(names[i:i+10])}")
+    print("\n原有组内预设（19 条）  例：python3 newinst.py --preset rotl")
+    for group in ("comb", "muldiv", "state", "unaligned"):
+        print(f"  {group:8}  {' '.join(GROUPS[group])}")
+    print("直接输入 MIN/MAX/MINU/MAXU 选标准码 0x33，--preset min/max/minu/maxu 选组内码 0x0b。")
+    print("--preset all 选原有 19 条，--preset standard 选标准 84 条。预设包含尚需实现的指令。")
+
+
+def resolve_names(names, presets):
+    """直接输入名称查标准表。--preset 兼容旧名称、分组及显式的 std.NAME。"""
+    if names and presets:
+        raise ValueError("直接输入指令名和 --preset 请选择一种。混测示例：--preset std.min min")
+    selected = {}
+    for token in names or presets or ():
+        if names or token.startswith("std."):
+            name = token.removeprefix("std.") if presets else token
+            if name not in STANDARD_PRESETS:
+                if name in TEAM_PRESETS or name in GROUPS:
+                    raise ValueError(f"{token} 请用 --preset {name}。用 --list 查看标准指令名")
+                reject_name(name, STANDARD_PRESETS)
+            key = standard_key(name)
+        else:
+            key = token
+            if key not in PRESETS and key not in GROUPS:
+                reject_name(key, (*PRESETS, *GROUPS))
+        for item in GROUPS.get(key, (key,)):
+            selected[item] = PRESETS[item]
+    return selected
+
+
+def reject_name(name, choices):
+    if name in {"jal", "jalr", "fence", "fence.i", "fence.tso", "pause", "ecall", "ebreak",
+                "mret", "sret", "wfi", "sfence.vma", "csrrw", "csrrs", "csrrc", "csrrwi",
+                "csrrsi", "csrrci"}:
+        raise ValueError(f"{name.upper()} 需要专项程序，不在 84 条运算、分支和访存预设中。"
+                         "请看《回归测试速查表》的跳转、屏障和系统指令一节")
+    match = difflib.get_close_matches(name, choices, n=3, cutoff=0.65)
+    hint = "，相近名称 " + "、".join(match) if match else ""
+    raise ValueError(f"找不到预设 {name!r}{hint}。用 --list 查看支持的指令名，其他题目可自填")
+
+
+def standard_cases(spec):
+    """补足普通向量不一定能触发的 RV32 边界。原组内预设与自填题保留原用例。"""
+    kind, _, width = spec
+    if kind == "B":
+        # lw 之前先把源寄存器设为 -1。相等和不等的输入都要有。
+        return [(a, b, src) for src in ("lw→rs1", "lw→rs2")
+                for a, b in ((1, 1), (0, 1), (1, 0))]
+    if kind == "L" and width < 4:
+        sign = 1 << (width * 8 - 1)
+        return [(value, -1, "符号边界") for value in (sign - 1, sign) for _ in range(4 // width)]
+    if kind == "S":
+        return [(0x12345678, -1, "lw→rs1"), (0x89abcdef, 3, "lw→rs2")]
+    if kind == "I5":
+        return [(0x80000001, shift, "移位边界") for shift in (0, 1, 16, 31)]
+    return []
 
 
 def field(label, x, bits):
@@ -403,7 +602,12 @@ class Program:
 
     def check_result(self, n, want):
         self.li(9, want)
-        self.emit(branch(0x63, 7, 9, 12), "beq x7, x9, +12  通过后继续")
+        if self.spec[:2] == ("B", 0x63):
+            # BEQ 是被测指令时，避免再用 BEQ 判断结果是否正确。
+            self.emit(branch(0x1063, 7, 9, 8), "bne x7, x9, +8  不同则失败")
+            self.emit(jump(12), "j +12  通过后继续")
+        else:
+            self.emit(branch(0x63, 7, 9, 12), "beq x7, x9, +12  通过后继续")
         self.li(10, n)
         self.exits.append(len(self.words))
         self.emit(0, "j finish  失败")
@@ -635,13 +839,20 @@ def got(log):
     return int(match[1], 16) if match else None
 
 
-def add_trace(work, units=True):
+def add_trace(work, units=True, results=False):
     # 只在 regression.snapshot 产生的临时仿真台中记录程序的 MEM 级 PC 和指令。
     tb = work / "tb_exam.sv"
     head, end, tail = tb.read_text(encoding="utf-8").rpartition("endmodule")
     if not end or "module tb_exam;" not in head:
         raise ValueError("请使用 exam 分支随附的 regression/tb_exam.sv")
-    observer = """
+    # ADDI、LUI、LW、SW 等也是自检程序的辅助指令，独立记录写回，避免同一错误互相抵消。
+    commit = '$fdisplay(exercise_file, "%08x %08x", pc_mem, op);'
+    if results:
+        commit = """$fdisplay(exercise_file, "%08x %08x %x %x %08x %x %x %08x %x %08x",
+                 pc_mem, op, dut.u_cpu.mem_wb_next.rf_w_en, dut.u_cpu.mem_wb_next.rd,
+                 dut.u_cpu.mem_wb_next.wb_data, dut.cpu_mem_req, dut.cpu_mem_we,
+                 dut.cpu_mem_addr, dut.cpu_mem_sel, dut.cpu_mem_wdata);"""
+    observer = f"""
   integer exercise_file;
   logic [31:0] exercise_base;
   initial begin
@@ -656,7 +867,7 @@ def add_trace(work, units=True):
     if (exercise_file != 0 && !rst && !dut.sys_rst && !written &&
         dut.cpu_step && !dut.u_cpu.trap_taken && pc_mem >= exercise_base &&
         pc_mem < exercise_base + 32'h4000)
-      $fdisplay(exercise_file, "%08x %08x", pc_mem, op);
+      {commit}
   end
   final if (exercise_file != 0) $fclose(exercise_file);
 """
@@ -748,6 +959,28 @@ def check_units(program, units):
         raise RuntimeError(f"重复或多余的{fields}记录，PC={extra[0]:#010x}")
 
 
+def check_commit(spec, row, signals):
+    write, rd, value, req, store, addr, sel, data = signals
+    expected = int(row["expected"], 16)
+    if row["rd"] in (0, "-"):
+        if write and rd:
+            raise RuntimeError(f"意外写入 x{rd}，{describe(row)}")
+    elif not write or (rd, value) != (row["rd"], expected):
+        got = f"x{rd}=0x{value:08x}" if write else "未写回"
+        raise RuntimeError(f"写回不符，实际 {got}，{describe(row)}")
+    if spec[0] not in ("L", "S"):
+        return
+    address = int(row["address"], 16)
+    lane = address % 4
+    mask = ((1 << spec[2]) - 1) << lane
+    if not req or (store, addr, sel) != (spec[0] == "S", address, mask):
+        raise RuntimeError(f"访存不符，req={req} we={store} 地址={addr:#010x} "
+                           f"掩码={sel:#x}（应为 {mask:#x}），{describe(row)}")
+    byte_mask = ((1 << (8 * spec[2])) - 1) << (lane * 8)
+    if store and (data ^ expected) & byte_mask:
+        raise RuntimeError(f"写入字节不符，数据={data:#010x} 掩码={sel:#x}，{describe(row)}")
+
+
 def check_trace(trace, program, check_protocol=True):
     # 避免把错误跳过若干用例后写出的通过码当成成功。
     pcs = {int(r["pc"], 16): r for r in program.rows}
@@ -760,7 +993,7 @@ def check_trace(trace, program, check_protocol=True):
         else:
             events.append(tuple(int(x, 16) for x in data))
     completed = 0
-    for i, (pc, word) in enumerate(events):
+    for i, (pc, word, *signals) in enumerate(events):
         if pc in program.wrong_pcs:
             raise RuntimeError(f"错误路径指令被提交，PC={pc:#010x}")
         if pc not in pcs:
@@ -768,6 +1001,8 @@ def check_trace(trace, program, check_protocol=True):
         row = pcs[pc]
         if completed + 1 != row["id"] or word != int(row["word"], 16):
             raise RuntimeError(f"执行顺序或机器码不符，下一组应为 #{completed+1}，实际 PC={pc:#x} 指令={word:#010x}")
+        if signals:
+            check_commit(program.spec, row, signals)
         if row["offset"]:
             target = pc + (row["offset"] if int(row["expected"], 16) else 4)
             if i+1 == len(events) or events[i+1][0] != target:
@@ -854,7 +1089,8 @@ def run(args, batches):
             # 允许改过内层信号名的工程单独运行功能测试。--all 保留原回归的断言。
             tb = work / "tb_exam.sv"
             tb.write_text("`undef TEST_EXTENSIONS\n" + tb.read_text(encoding="utf-8"), encoding="utf-8")
-        add_trace(work, protocol)
+        results = not args.functional_only and any(key in GROUPS["standard"] for key in batches)
+        add_trace(work, protocol, results)
         if args.all:
             opts = argparse.Namespace(assemble=False, refresh_images=False, project=args.project)
             available = reg.cases_for(args.project) if hasattr(reg, "cases_for") else reg.CASES
@@ -896,9 +1132,11 @@ def run(args, batches):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="列出 19 条内置指令和分组")
-    parser.add_argument("--preset", nargs="+", type=str.lower, choices=(*PRESETS, *GROUPS),
-                        metavar="NAME", help="指令或分组名，可用空格分隔多个。all 选择 19 条指令")
+    parser.add_argument("names", nargs="*", type=str.lower, metavar="INST",
+                        help="标准 RV32 指令名，大小写均可，多个名称用空格分隔。省略时读取顶部自填题")
+    parser.add_argument("--list", action="store_true", help="列出 84 条标准指令和原有 19 条组内指令")
+    parser.add_argument("--preset", nargs="+", type=str.lower, metavar="NAME",
+                        help="原有预设、标准指令或分组。all 选原有 19 条，standard 选标准 84 条")
     parser.add_argument("--functional-only", action="store_true", help="跳过扩展单元内部握手检查，保留程序和 PC 自检")
     parser.add_argument("--mode", choices=("lite", "full", "both"), help="默认 lite，--all 时默认 both")
     path = parser.add_mutually_exclusive_group()
@@ -912,42 +1150,44 @@ def main():
     parser.add_argument("--jobs", type=int, default=6)
     args = parser.parse_args()
     if args.list:
-        for group, names in GROUPS.items():
-            if group != "all":
-                print(f"{group:10}  {' '.join(names)}")
-        print("all         全部 19 条指令")
+        list_presets()
         return 0
     if not 0 <= args.random <= 256 or args.jobs < 1:
         parser.error("--random 取 0..256，--jobs 至少为 1")
     args.mode = args.mode or ("both" if args.all else "lite")
     args.project = args.project.resolve()
     start = time.monotonic()
-    selected = {}
-    if args.preset:
-        for key in args.preset:
-            for name in GROUPS.get(key, (key,)):
-                selected[name] = PRESETS[name]
-    else:
+    selected = resolve_names(args.names, args.preset)
+    if not selected:
         selected["custom"] = ENCODING, calc
     batches = {}
     print(f"工程 {args.project}，随机种子 {args.seed}")
     if args.functional_only:
         print("仅做功能与执行顺序检查，跳过扩展单元内部握手检查")
+    if args.preset and "standard" in args.preset:
+        print("标准预设包含当前工程尚未实现的指令。选题验证可直接输入单条指令名")
+    for key in sorted(AMBIGUOUS.intersection(args.preset or ())):
+        print(f"提示：--preset {key} 选择组内 0x0b。标准 0x33 请用 python3 newinst.py {key.upper()}")
     for name, (encoding, fn) in selected.items():
         spec = layout(encoding)
-        tests = vectors(spec[0], args.random, args.seed, () if args.preset else EXTRA)
+        custom = name == "custom"
+        tests = vectors(spec[0], args.random, args.seed, EXTRA if custom else ())
+        if name in GROUPS["standard"]:
+            tests.extend(standard_cases(spec))
         if len(tests) > 300:
             raise ValueError("每批最多 300 组，请减少随机用例或 EXTRA")
         programs = {key: Program(spec, tests, key == "v1", fn) for key in ("bare", "v1")}
-        folder = args.out / name if args.preset else args.out
+        folder = args.out if custom else args.out / name
         folder.mkdir(exist_ok=True, parents=True)
         for key, program in programs.items():
             program.export(folder, key)
         batches[name] = programs
-        print(f"{name.upper():8} {encoding}，{len(programs['bare'].rows)} 组")
+        print(f"{name.upper():10} {encoding}，opcode=0x{encoding[1]:02x}，{len(programs['bare'].rows)} 组")
         if len(selected) == 1:
             print(describe(programs["v1" if args.monitor else "bare"].rows[0]))
-    print(f"用例表、汇编和机器码已保存到 {args.out.resolve()}", flush=True)
+            print(f"输出目录 {folder.resolve()}")
+    if len(selected) > 1:
+        print(f"共 {len(selected)} 条，用例表、汇编和机器码已保存到 {args.out.resolve()}", flush=True)
     if args.generate_only:
         print("仅生成，未运行仿真")
         return 0
