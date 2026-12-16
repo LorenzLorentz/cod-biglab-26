@@ -19,7 +19,7 @@ SUITE = ROOT / "regression"
 IMAGES = SUITE / "images"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SUITE))
-from isa import ISA, REQUIRED, CAUSES, IRQS, executed
+from isa import BASE_ISA, EXT_ISA, ISA, REQUIRED, CAUSES, IRQS, executed
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class Case:
 
 
 # traps 依次为 cpu_top.mem_exc_cause 的 5 位值。中断为 16 + 中断号。
-CASES = [
+BASE_CASES = [
     Case("lab5", "Lab 5 求和 5050 和串口 done!", 5050, cycles=1_000_000),
     Case("alu", "23 条运算、比较、移位和高位立即数指令", 0x68000001),
     Case("branches", "六种分支双向比较、预测命中和误预测恢复", 0x68000002),
@@ -60,6 +60,33 @@ CASES = [
     Case("peripherals", "矩阵乘加、DMA、缓存可见性和 1600 个 RGB332 像素",
          0x68000006, mode="full", cycles=850_000),
 ]
+EXT_CASES = [
+    Case("comb", "旋转、大小比较、置位计数、位反转及前递", 0x68000010),
+    Case("muldiv", "RV32M 乘除余数、特殊值及连续相关运算", 0x68000011),
+    Case("sacc", "累加状态、连续依赖、暂停与异常冲刷", 0x68000012, (2, 2, 5)),
+    Case("unaligned", "跨字加载和存储、字节掩码、跨 SRAM", 0x68000013),
+    Case("unaligned_fault", "跨页、两拍访问异常与重试", 0x68000014, (5, 7, 5, 7, 13, 15, 13, 15)),
+    Case("ext_forward", "跨字暂停时保留 WB 前递、混合流水线依赖", 0x68000015),
+    Case("predict_mul", "已预测跳转改写为 MUL 后仍执行乘法", 0x68000016),
+    Case("predict_sacc", "已预测跳转改写为 SACC 后冲掉错误路径", 0x68000017),
+    Case("ext_v1", "监控程序 V1 串口执行全部 19 条扩展", 0x68000018, monitor=True),
+]
+CASES = BASE_CASES + EXT_CASES
+EXT_MODULES = {"comb_unit.sv", "multi_cycle_unit.sv", "state_unit.sv", "unaligned_mem.sv"}
+
+
+def cases_for(project):
+    # 允许显式指定旧版 dev 或 Lite 做对照。只缺部分文件应报告工程配置错误。
+    tree = ET.parse(project / "thinpad_top.xpr")
+    present = {Path(n.get("Path")).name for n in tree.findall(".//FileSet[@Name='sources_1']/File")}
+    if EXT_MODULES <= present:
+        return CASES
+    if EXT_MODULES & present or project == ROOT:
+        raise ValueError(f"工程缺少扩展模块 {sorted(EXT_MODULES - present)}")
+    print("当前指定的是旧工程，仅运行原 51 条指令对应的测试。")
+    return BASE_CASES
+
+
 FIRMWARE = {
     "lab5.bin": "8392d6a970b8328a43dccb2ad5fec5d5bcb92f14e9fffefdffe0560fa3910eef",
     "kernel-5736926b5353.bin": "5736926b5353079194a22f3ff78181155ae57627df48816d1e9cfad02a0268bb",
@@ -105,7 +132,7 @@ def source_of(case, project):
     if case.name == "uart_irq":
         sample = project / "software/uart/uart_rx_irq.S"
         return sample if sample.is_file() else SUITE / "tests/uart_irq.S"
-    name = "regression" if case.monitor else case.name
+    name = "regression" if case.name == "monitor" else case.name
     return SUITE / "tests" / (name + ".S")
 
 
@@ -165,6 +192,7 @@ def snapshot(project, work):
     # Verilator 的 Makefile 对工程目录中的空格较敏感，编译命令只传临时目录相对路径。
     shutil.copyfile(SUITE / "tb_exam.sv", work / "tb_exam.sv")
     shutil.copyfile(SUITE / "tests/video_check.svh", work / "video_check.svh")
+    shutil.copyfile(SUITE / "tests/extension_check.svh", work / "extension_check.svh")
     for file in rtl:
         if not (work / file).is_file():
             raise ValueError(f"找不到 XPR 引用的 {file}")
@@ -184,6 +212,8 @@ def build(work, sources, mode, jobs):
            "-Mdir", obj, "-o", "sim", "-Isrc/sources_1/new"]
     if mode == "full":
         cmd += ["-DTEST_FULL"]
+    if EXT_MODULES <= {path.name for path in rtl}:
+        cmd += ["-DTEST_EXTENSIONS"]
     run([*cmd, "tb_exam.sv", *map(str, rtl)], work, 240)
     return work / obj / "sim"
 
@@ -212,6 +242,8 @@ def simulate(sim, work, case, data, verbose):
         cmd.append("+VIDEO_CHECK")
     if case.name == "video_patterns":
         cmd.append("+PATTERN_CHECK")
+    if case.name == "ext_v1":
+        cmd.append("+USER_TRACE")
     trace = work / "trace.txt"
     required = set(REQUIRED.get(case.name, "").split())
     if required:
@@ -220,6 +252,8 @@ def simulate(sim, work, case, data, verbose):
     try:
         log = run(cmd, work, 90)
     except RuntimeError as error:
+        if case in EXT_CASES:
+            raise RuntimeError(f"请对照 regression/tests/{case.name}.S 的检查编号\n{error}") from None
         match = re.search(r"ALU case 0x([0-9a-f]+)", str(error))
         if match:
             code = int(match[1], 16)
@@ -265,15 +299,19 @@ def test_mode(args, work, sources, binaries, mode, cases):
         row["seconds"] = round(time.monotonic() - tick, 3)
         rows.append(row)
     passed = sum(row["passed"] for row in rows)
-    complete = not (args.only or args.program)
+    complete = not (args.only or args.program or args.extensions)
     ok = passed == len(cases)
     elapsed = round(time.monotonic() - start, 2)
     print(f"[{mode.upper()}] {passed}/{len(rows)} 通过，耗时 {elapsed:.2f} s")
+    if args.extensions or (complete and any(c in EXT_CASES for c in cases)):
+        print(f"  扩展指令 {len(seen & EXT_ISA)}/{len(EXT_ISA)}")
+        ok &= EXT_ISA <= seen
     if complete:
-        print(f"  指令 {len(seen)}/{len(ISA)}，同步异常 {len(traps & CAUSES)}/{len(CAUSES)}，"
+        target = ISA if any(c in EXT_CASES for c in cases) else BASE_ISA
+        print(f"  指令 {len(seen)}/{len(target)}，同步异常 {len(traps & CAUSES)}/{len(CAUSES)}，"
               f"中断 {len(traps & IRQS)}/{len(IRQS)}")
-        if seen != ISA or traps != CAUSES | IRQS:
-            print(f"  缺少指令 {sorted(ISA-seen)}，缺少陷阱 {sorted((CAUSES | IRQS)-traps)}")
+        if seen != target or traps != CAUSES | IRQS:
+            print(f"  缺少指令 {sorted(target-seen)}，缺少陷阱 {sorted((CAUSES | IRQS)-traps)}")
             ok = False
     return {"mode": mode, "passed": ok, "seconds": elapsed, "cases": rows,
             "instructions": sorted(seen), "trap_codes": sorted(traps)}
@@ -289,6 +327,7 @@ def main():
     parser.add_argument("--assemble", action="store_true", help="从汇编源码重建用例，不使用预编译副本")
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--list", action="store_true", help="列出用例")
+    select.add_argument("--extensions", action="store_true", help="只运行四类新增单元的专项回归")
     select.add_argument("--only", nargs="+", choices=[c.name for c in CASES], help="只运行指定用例")
     select.add_argument("--refresh-images", action="store_true", help="用本工程汇编源码更新随附镜像")
     select.add_argument("--program", type=Path, help="运行自定义 .S 或 .bin，结果写入 0x80400000")
@@ -297,7 +336,7 @@ def main():
     args = parser.parse_args()
     args.project = args.project.resolve()
     if args.list:
-        for case in CASES:
+        for case in cases_for(args.project):
             print(f"{case.name:18} {case.mode:5} {case.description}")
         return 0
     if args.jobs < 1:
@@ -313,7 +352,10 @@ def main():
     else:
         if args.expect is not None or args.monitor:
             parser.error("--expect 和 --monitor 仅配合 --program 使用")
-        cases = [c for c in CASES if not args.only or c.name in args.only]
+        available = cases_for(args.project)
+        if available == BASE_CASES and (args.extensions or any(c.name in (args.only or []) for c in EXT_CASES)):
+            parser.error("该工程未加入 exam 分支的四个新增模块")
+        cases = EXT_CASES if args.extensions else [c for c in available if not args.only or c.name in args.only]
     modes = ["lite", "full"] if args.mode == "both" else [args.mode]
     if args.only and any(c.mode not in modes + ["both"] for c in cases):
         parser.error("选择的用例与 --mode 不匹配，请用 --list 核对")

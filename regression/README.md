@@ -10,28 +10,30 @@ python3 regression.py
 
 | 配置 | I-Cache | D-Cache | NPU、视频 | 全套通过标志 |
 | --- | --- | --- | --- | --- |
-| Lite | 32 行，128 B | 64 行，256 B | 关闭，MMIO 访问报错 | `17/17` |
-| Full | 64 行，256 B | 256 行，1 KiB | 打开 | `19/19` |
+| Lite | 32 行，128 B | 64 行，256 B | 关闭，MMIO 访问报错 | `26/26` |
+| Full | 64 行，256 B | 256 行，1 KiB | 打开 | `28/28` |
 
-两版各应显示 `指令 51/51，同步异常 13/13，中断 2/2`，最后一行以 `PASS` 开头。失败返回非零退出码，单项失败后继续测试其余用例。若只筛选某几项，汇总只统计所选用例。
+两版各应显示 `指令 70/70，同步异常 13/13，中断 2/2`。指令数表示已执行的种类，最终结果看通过项数和最后一行的 `PASS`。失败返回非零退出码，单项失败后继续测试其余用例。若只筛选某几项，汇总只统计所选用例。
 
 ## 考试时怎么用
 
 1. 拉取工程后先空跑一次，确认两版都过。
 2. 只改新指令的 RTL，用 `--mode lite` 快速复查。需要追查某一项时用 `--only` 和 `--verbose`。
-3. 单独测新指令的机器码、边界值和相邻指令依赖。原有的 51 条回归不会自动验证新增指令的语义。
+3. 用 [newinst.py](../新指令自测.md) 单独测题目指令的机器码、边界值和相邻指令依赖。常规回归负责现有 70 条指令。
 4. 提交前运行完整回归，再在 Full 下重跑新指令，核对顶层宏，继续 Vivado 和课程平台评测。
 
 ```sh
 python3 regression.py --mode lite
 python3 regression.py --mode full
+python3 regression.py --extensions
+python3 regression.py --only ext_forward predict_mul predict_sacc
 python3 regression.py --mode lite --only alu dependencies branches --verbose
 python3 regression.py --only monitor
 python3 regression.py --list
 python3 regression.py --report result.json
 ```
 
-若从本地 Lite 目录测试旁边原始的无宏版本，用 `python3 regression.py --mode full --project ../cod26-grp68-dev`。测试其他目录时也要指向实际修改过的那一份工程。
+测试旁边原始的无宏版本，用 `python3 regression.py --mode full --project ../cod26-grp68-dev`。若用 `--project` 指向未加入四个单元的旧版，脚本会明确提示并按旧版 51 条指令运行。若缺少部分模块会报告工程配置错误。
 
 ### 用新指令做专项测试
 
@@ -64,14 +66,18 @@ python3 regression.py --program my.S --expect 42 --monitor
 | 屏障 | 3 | FENCE FENCE.I SFENCE.VMA | pressure、vm |
 | CSR | 6 | CSRRW CSRRS CSRRC CSRRWI CSRRSI CSRRCI | privilege |
 | 系统和返回 | 3 | ECALL EBREAK MRET | privilege |
+| 组合运算 | 8 | ROTL ROTR MIN MAX MINU MAXU POPCNT BITREV | comb |
+| RV32M | 8 | MUL MULH MULHSU MULHU DIV DIVU REM REMU | muldiv |
+| 隐式累加器 | 1 | SACC | sacc |
+| 非对齐访存 | 2 | ULD.W UST.W | unaligned、unaligned_fault |
 
-当前未译码 XORI、M 扩展乘除、压缩指令、原子和浮点指令。写汇编时特别注意 `not` 常展开为 XORI。伪指令按展开后的机器码统计。NPU 的 LDTILE 和 TMUL 通过 MMIO 提交，单独列在外设测试中。
+当前未译码 XORI、压缩指令、原子和浮点指令。写汇编时特别注意 `not` 常展开为 XORI。伪指令按展开后的机器码统计。NPU 的 LDTILE 和 TMUL 通过 MMIO 提交，单独列在外设测试中。
 
 [isa.py](isa.py) 保存编码与专项用例的映射。[测试台](tb_exam.sv) 在 CPU 推进时记录 MEM 级有效机器码，排除气泡、被冲掉的指令和意外陷阱。ECALL 和 EBREAK 由预期异常确认。只有对应专项真正执行过所要求的指令、汇编自检成功且测试台检查通过，该项才通过。数字表示指令种类和陷阱种类，未穷举全部输入组合。
 
 ## 功能与用例
 
-以下 16 项两版共用。源文件见 [tests](tests/)，可用测试名筛选。
+两版共用以下 16 项，以及[四类新增单元的 9 项测试](extensions.md)。源文件见 [tests](tests/)，可用测试名筛选。
 
 | 用例 | 检查内容 |
 | --- | --- |

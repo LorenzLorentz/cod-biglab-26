@@ -12,7 +12,7 @@ def calc(a, b):
 # ===== 常用写法。按题面改数字，二进制要写 0b 前缀 =====
 # R    ("R",   0x33, 7, 0x20)    return a & ~b              # ANDN
 # I    ("I",   0x13, 4)          return a ^ b               # b 已符号扩展
-# IU   ("IU",  0x0b, 1)          return a + b               # b 零扩展
+# IU   ("IU",  0x2b, 1)          return a + b               # 假设题目，b 零扩展
 # I5   ("I5",  0x13, 5, 0x20)    return s32(a) >> b         # SRAI
 # ONE  ("ONE", 0x13, 1, 0x600)   return clz(a)              # 固定 imm12
 # B    ("B",   0x63, 2)          return (a & b) != 0        # 自定义分支
@@ -448,7 +448,8 @@ def run(args, programs):
         add_trace(work)
         if args.all:
             opts = argparse.Namespace(assemble=False, refresh_images=False, project=args.project)
-            binaries = reg.programs(opts, [c for c in reg.CASES if c.mode in (*modes, "both")], work)
+            available = reg.cases_for(args.project) if hasattr(reg, "cases_for") else reg.CASES
+            binaries = reg.programs(opts, [c for c in available if c.mode in (*modes, "both")], work)
         for mode in modes:
             print(f"\n[{mode.upper()}] 编译当前 RTL", flush=True)
             try:
@@ -466,7 +467,7 @@ def run(args, programs):
                       (f"  {len(prog.rows)}/{len(prog.rows)}" if ok else ""), flush=True)
                 success &= ok
             if args.all:
-                cases = [c for c in reg.CASES if c.mode in ("both", mode)]
+                cases = [c for c in available if c.mode in ("both", mode)]
                 passed = 0
                 for case in cases:
                     try:

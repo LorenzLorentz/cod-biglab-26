@@ -1,6 +1,6 @@
 """对照 sig_gen.sv 的既有指令。按机器码统计，避免把汇编伪指令或错误路径算作覆盖。"""
 
-# (掩码, 固定位) -> 指令名。新增指令有自己的专项测试，不影响旧指令集合。
+# (掩码, 固定位) -> 指令名。掩码只约束 sig_gen 真正检查的字段。
 ENCODINGS = {}
 
 
@@ -30,7 +30,13 @@ group(0xffffffff, 0x00100073, "EBREAK")
 group(0xffffffff, 0x30200073, "MRET")
 group(0xfe007fff, 0x12000073, "SFENCE.VMA")
 
+BASE_ISA = set(ENCODINGS.values())
+group(0x707f, 0x0b, "ROTL ROTR MIN MAX MINU MAXU POPCNT BITREV")
+group(0xfe00707f, 0x02000033, "MUL MULH MULHSU MULHU DIV DIVU REM REMU")
+group(0x707f, 0x5b, "SACC")
+group(0x707f, 0x7b, "ULD.W - UST.W")
 ISA = set(ENCODINGS.values())
+EXT_ISA = ISA - BASE_ISA
 CAUSES = {0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15}
 # 5 位内部编码最高位表示中断，对应 mcause[31]。
 IRQS = {16 + 7, 16 + 11}
@@ -43,9 +49,18 @@ REQUIRED = {
     "pressure": "JAL JALR FENCE FENCE.I",
     "privilege": "CSRRW CSRRS CSRRC CSRRWI CSRRSI CSRRCI ECALL EBREAK MRET",
     "vm": "SFENCE.VMA",
+    "comb": "ROTL ROTR MIN MAX MINU MAXU POPCNT BITREV",
+    "muldiv": "MUL MULH MULHSU MULHU DIV DIVU REM REMU",
+    "sacc": "SACC",
+    "unaligned": "ULD.W UST.W",
+    "unaligned_fault": "ULD.W UST.W",
+    "ext_forward": "ULD.W UST.W SACC ROTL ROTR MUL DIV",
+    "predict_mul": "MUL FENCE.I",
+    "predict_sacc": "SACC FENCE.I",
 }
-if len(ISA) != 51 or ISA != set(" ".join(REQUIRED.values()).split()):
+if len(BASE_ISA) != 51 or len(EXT_ISA) != 19 or ISA != set(" ".join(REQUIRED.values()).split()):
     raise ValueError("检查指令清单和用例对应关系")
+REQUIRED["ext_v1"] = " ".join(sorted(EXT_ISA))
 
 
 def executed(trace):

@@ -109,6 +109,8 @@ module tb_exam;
   bit [3:0] written_lanes;
   wire written = &written_lanes;
   int fd, traps;
+  bit user_trace;
+  logic [31:0] user_end;
   bit pred_ok, pred_wrong, load_stall, ihit, ifill, dhit, dfill, itlb, dtlb;
   bit [7:0] taken_mask, fallthrough_mask;
   int sb_peak;
@@ -142,6 +144,7 @@ module tb_exam;
         if (!allowed[cause] || traps >= 64) $fatal(1, "%s unexpected trap", phase);
       end
       if (fd != 0 && !written && (pc_mem != 0 || dut.u_cpu.ex_mem.pc_plus_4 != 0) &&
+          (!user_trace || (pc_mem >= 32'h80100000 && pc_mem < user_end)) &&
           (!dut.u_cpu.trap_taken || cause == 8 || cause == 11 || cause == 3))
         $fdisplay(fd, "%08x", op);
       if (!dut.u_cpu.trap_taken) begin
@@ -175,6 +178,9 @@ module tb_exam;
 
 `ifdef TEST_FULL
   `include "video_check.svh"
+`endif
+`ifdef TEST_EXTENSIONS
+  `include "extension_check.svh"
 `endif
 
   initial begin
@@ -211,6 +217,8 @@ module tb_exam;
     rst = 0;
     if (mode == "monitor") begin
       if (!$value$plusargs("WORDS=%d", words)) $fatal(1, "missing WORDS");
+      user_trace = $test$plusargs("USER_TRACE");
+      user_end = ENTRY + words * 4;
       $readmemh("user.hex", code);
       phase = "V1 boot";
       check_string("MONITOR for RISC-V - initialized.");
@@ -271,6 +279,9 @@ module tb_exam;
       if (!(ihit && ifill && dhit && dfill) || sb_peak != 8) $fatal(1, "cache/store buffer coverage");
     end
     if (mode == "vm" && !(itlb && dtlb)) $fatal(1, "TLB probe hit I=%b D=%b", itlb, dtlb);
+`ifdef TEST_EXTENSIONS
+    check_extensions(mode);
+`endif
 `ifdef TEST_FULL
     if ($test$plusargs("VIDEO_CHECK") || $test$plusargs("PATTERN_CHECK")) check_video();
 `endif
