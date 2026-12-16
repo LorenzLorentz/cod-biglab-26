@@ -357,7 +357,9 @@ module cpu_top (
         && ((use_rs1 && (id_ex.rd == rs1)) || (use_rs2 && (id_ex.rd == rs2)));
     // SACC 写隐式状态, 普通前递看不见; 像 load-use 一样插一拍气泡
     assign state_hazard = id_ex.state_we && use_acc && if_id.valid;
-    assign pc_stall = (load_use_hazard || state_hazard) && !mem_redirect_taken;
+    // 预测失误时，ID 指令将被冲掉，它的依赖不能阻止 EX 纠正 PC。
+    assign pc_stall = (load_use_hazard || state_hazard)
+        && !mem_redirect_taken && !redirect_mispredict;
     assign if_id_stall = pc_stall;
 
     // 异常处理
@@ -492,13 +494,12 @@ module cpu_top (
 
     // (2) 多周期乘除: 运行时整条流水线冻结 (md_hold), done 拍结果进 ex_mem
     assign ex_md_active = id_ex.is_muldiv && !id_ex.exc_valid;
-    assign md_start = ex_md_active && !md_busy && !redirect_mispredict
-        && !global_stall && !mem_redirect_taken;
+    // EX 自己的旧 taken 预测只冲刷后续指令，本条乘除仍要启动并等待完成。
+    assign md_start = ex_md_active && !md_busy && !global_stall && !mem_redirect_taken;
     assign md_consume = ex_md_active && md_done
         && !global_stall && !mem_multi_hold && !mem_redirect_taken;
     assign md_flush = mem_redirect_taken || (id_ex.is_muldiv && id_ex.exc_valid);
-    assign md_hold = ex_md_active && !md_done && !redirect_mispredict
-        && !mem_redirect_taken;
+    assign md_hold = ex_md_active && !md_done && !mem_redirect_taken;
 
     multi_cycle_unit u_multi_cycle (
         .clk(clk),
@@ -850,17 +851,12 @@ module cpu_top (
             id_ex <= '0;
             ex_mem <= '0;
             mem_wb <= '0;
-        end else if (global_stall || md_hold) begin
+        end else if (pipe_stall) begin
+            // 跨字访存的中间拍只步进 D-Cache，保留 WB 给暂停的 EX 前递。
             if_id <= if_id;
             id_ex <= id_ex;
             ex_mem <= ex_mem;
             mem_wb <= mem_wb;
-        end else if (mem_multi_hold) begin
-            // 非对齐中间拍: 冻结上游和 ex_mem, 不提交半成品
-            if_id <= if_id;
-            id_ex <= id_ex;
-            ex_mem <= ex_mem;
-            mem_wb <= '0;
         end else begin
             if (if_id_flush) begin
                 if_id <= IF_ID_NOP; // flush
